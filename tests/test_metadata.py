@@ -98,6 +98,91 @@ class NumberFrame(pd.DataFrame):
         return lambda result: 1
 
 
+class StrictFrame(pd.DataFrame):
+    """Subclass whose constructor requires column ``x``."""
+
+    _metadata = ["myvar"]
+
+    @property
+    def _constructor(self):
+        """Return a constructor that rejects frames without ``x``."""
+
+        def construct(data: pd.DataFrame) -> StrictFrame:
+            """Build a frame when column ``x`` is present."""
+            frame = pd.DataFrame(data)
+            if "x" not in frame.columns:
+                raise ValueError("Strict needs column x")
+            return StrictFrame(frame)
+
+        return construct
+
+
+class BoomFinalize(pd.DataFrame):
+    """Subclass whose ``__finalize__`` raises."""
+
+    _metadata = ["myvar"]
+
+    @property
+    def _constructor(self) -> type[BoomFinalize]:
+        """Return this subclass."""
+        return BoomFinalize
+
+    def __finalize__(self, other, method=None, **kwargs):
+        """Raise instead of copying metadata."""
+        del other, method, kwargs
+        raise RuntimeError("finalize failed")
+
+
+class FillsOnCopy(pd.DataFrame):
+    """Subclass whose ``copy`` sets a metadata name the source never had."""
+
+    _metadata = ["myvar", "extra"]
+
+    @property
+    def _constructor(self) -> type[FillsOnCopy]:
+        """Return this subclass."""
+        return FillsOnCopy
+
+    def copy(self, deep: bool = True) -> FillsOnCopy:
+        """Copy and set ``extra``."""
+        copied = pd.DataFrame.copy(self, deep=deep)
+        copied.extra = 1
+        return copied
+
+
+class ShareAttrsOnCopy(pd.DataFrame):
+    """Subclass whose ``copy`` reuses the source ``attrs`` dict."""
+
+    _metadata = ["myvar"]
+
+    @property
+    def _constructor(self) -> type[ShareAttrsOnCopy]:
+        """Return this subclass."""
+        return ShareAttrsOnCopy
+
+    def copy(self, deep: bool = True) -> ShareAttrsOnCopy:
+        """Copy and share ``attrs`` by identity."""
+        copied = pd.DataFrame.copy(self, deep=deep)
+        copied.attrs = self.attrs
+        return copied
+
+
+class UncopyableFrame(pd.DataFrame):
+    """Subclass whose ``copy`` always fails."""
+
+    _metadata = ["myvar"]
+
+    @property
+    def _constructor(self) -> type[UncopyableFrame]:
+        """Return this subclass."""
+        return UncopyableFrame
+
+    def copy(self, deep: bool = True) -> UncopyableFrame:
+        """Refuse to copy."""
+        del deep
+        raise RuntimeError("no copy")
+
+
 class NoConstructor(pd.DataFrame):
     """Subclass whose constructor is not callable."""
 
@@ -365,6 +450,34 @@ registered(pf.register_series_method, "tag_series", tagged_series)
 registered(pf.register_dataframe_method, "bump_myvar", bumped)
 registered(pf.register_dataframe_method, "clear_myvar", cleared)
 registered(pf.register_dataframe_method, "rewrap_frame", rewrapped)
+registered(
+    pf.register_dataframe_method,
+    "return_other_frame",
+    lambda df, other: other,
+)
+
+
+def plain_with_method_attrs(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a plain frame that sets its own ``attrs``."""
+    del df
+    out = pd.DataFrame({"y": [1]})
+    out.attrs["mine"] = 1
+    out.attrs["k"] = 9
+    return out
+
+
+def frame_without_x(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a plain frame that has no column ``x``."""
+    del df
+    return pd.DataFrame({"y": [1]})
+
+
+registered(
+    pf.register_dataframe_method,
+    "plain_with_method_attrs",
+    plain_with_method_attrs,
+)
+registered(pf.register_dataframe_method, "frame_without_x", frame_without_x)
 
 
 @CHECK
@@ -498,6 +611,118 @@ def test_same_subclass_fills_omitted_metadata() -> None:
     assert frame.attrs["history"] == []
     assert out.flags.allows_duplicate_labels is False
     assert frame.flags.allows_duplicate_labels is False
+    assert frame.myvar == 2
+
+
+def test_returning_another_frame_does_not_mutate_it() -> None:
+    """A method that returns another frame leaves that frame unchanged."""
+    caller = MetadataFrame({"a": [1]})
+    caller.myvar = 2
+    caller.attrs = {"history": [1], "source": "survey"}
+    other = MetadataFrame({"b": [3]})
+    other.myvar = None
+    other.attrs.clear()
+    out = caller.return_other_frame(other)
+    assert other.myvar is None
+    assert other.attrs == {}
+    assert caller.myvar == 2
+    assert caller.attrs == {"history": [1], "source": "survey"}
+    assert out is not other
+    assert out is not caller
+    assert type(out) is MetadataFrame
+    assert out.myvar == 2
+    assert out.attrs["source"] == "survey"
+    assert out.attrs["history"] == [1]
+    out.attrs["history"].append("done")
+    assert other.attrs == {}
+    assert caller.attrs["history"] == [1]
+
+
+def test_finalize_error_returns_the_method_result() -> None:
+    """A finalizer that raises leaves the method's result unchanged."""
+    frame = BoomFinalize({"a": [1]})
+    frame.myvar = 6
+    frame.attrs["source"] = "survey"
+    out = frame.rebuild_plain_frame()
+    assert type(out) is pd.DataFrame
+    assert out.attrs == {}
+    assert "myvar" not in out.__dict__
+    assert frame.myvar == 6
+    assert frame.attrs == {"source": "survey"}
+
+
+def test_copy_keeps_a_metadata_value_it_created() -> None:
+    """A non-empty metadata value created by ``copy`` is not removed."""
+    caller = MetadataFrame({"a": [1]})
+    caller.myvar = 2
+    caller.attrs = {"history": [], "source": "survey"}
+    other = FillsOnCopy({"b": [1]})
+    other.myvar = None
+    out = caller.return_other_frame(other)
+    assert other.myvar is None
+    assert out is not other
+    assert out.extra == 1
+    assert out.myvar == 2
+
+
+def test_shared_attrs_on_copy_are_detached() -> None:
+    """An ``attrs`` dict reused by ``copy`` is replaced with a deep copy."""
+    caller = MetadataFrame({"a": [1]})
+    caller.myvar = 2
+    caller.attrs = {"history": [1], "source": "survey"}
+    other = ShareAttrsOnCopy({"b": [1]})
+    other.myvar = 4
+    other.attrs["history"] = []
+    out = caller.return_other_frame(other)
+    assert out is not other
+    assert out.myvar == 4
+    out.attrs["history"].append("done")
+    assert other.attrs["history"] == []
+    assert caller.attrs["history"] == [1]
+
+
+def test_uncopyable_result_is_left_unchanged() -> None:
+    """When a returned frame cannot be copied, it is not modified."""
+    caller = MetadataFrame({"a": [1]})
+    caller.myvar = 2
+    caller.attrs = {"history": [1], "source": "survey"}
+    other = UncopyableFrame({"b": [3]})
+    other.myvar = None
+    out = caller.return_other_frame(other)
+    assert out is other
+    assert other.myvar is None
+    assert other.attrs == {}
+    assert caller.myvar == 2
+
+
+def test_constructor_error_returns_the_method_result() -> None:
+    """A constructor that raises does not replace or alter the method result."""
+    frame = StrictFrame({"x": [1]})
+    frame.myvar = 4
+    frame.attrs["source"] = "survey"
+    out = frame.frame_without_x()
+    assert type(out) is pd.DataFrame
+    assert list(out.columns) == ["y"]
+    assert out.attrs == {}
+    assert "myvar" not in out.__dict__
+    assert frame.myvar == 4
+    assert frame.attrs == {"source": "survey"}
+
+
+def test_rebuild_keeps_attrs_the_method_set() -> None:
+    """Rebuilding a subclass keeps attrs keys the method set."""
+    frame = MetadataFrame({"x": [1]})
+    frame.myvar = 2
+    frame.attrs = {"k": 1, "history": []}
+    out = frame.plain_with_method_attrs()
+    assert type(out) is MetadataFrame
+    assert out.myvar == 2
+    assert out.attrs["mine"] == 1
+    assert out.attrs["k"] == 9
+    assert out.attrs["history"] == []
+    assert out.attrs is not frame.attrs
+    out.attrs["history"].append("done")
+    assert frame.attrs == {"k": 1, "history": []}
     assert frame.myvar == 2
 
 

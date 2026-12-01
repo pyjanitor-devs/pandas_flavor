@@ -17,6 +17,9 @@ from pandas.core.groupby.generic import DataFrameGroupBy, SeriesGroupBy
 from pandas.util._exceptions import find_stack_level
 
 method_call_ctx_factory = None
+# Returned by ``rebuild_with_constructor`` when the subclass constructor or
+# finalizer fails. The method's own result is then returned unchanged.
+keep_method_result = object()
 
 
 def metadata_names(obj: object) -> list[str]:
@@ -164,17 +167,51 @@ def attrs_match(origin_attrs: dict, result_attrs: dict) -> bool:
     return compared is True
 
 
-def finalize_rebuilt(
+def overlay_method_attrs(
     origin: pd.DataFrame | pd.Series,
     rebuilt: pd.DataFrame | pd.Series,
+    method_attrs: dict,
 ) -> pd.DataFrame | pd.Series:
-    """Propagate metadata from ``origin`` onto a newly built pandas object.
+    """Keep ``attrs`` the method set, then fill any keys it left out.
 
-    ``origin`` is only read. ``attrs`` on the result are a deep copy.
+    ``origin`` is only read. The mapping assigned to ``rebuilt`` is a new
+    dict, and nested values taken from the method are copied.
 
     Args:
         origin: Object the registered method was called on.
         rebuilt: New DataFrame or Series created from the method result.
+        method_attrs: ``attrs`` from the object the method returned.
+            An empty mapping leaves ``rebuilt`` unchanged aside from
+            detaching a shared dict.
+
+    Returns:
+        ``rebuilt``.
+    """
+    rebuilt = detach_shared_attrs(origin, rebuilt)
+    if not method_attrs:
+        return rebuilt
+    current = getattr(rebuilt, "attrs", None)
+    merged = deepcopy(current) if isinstance(current, dict) else {}
+    for key, value in method_attrs.items():
+        merged[key] = deepcopy(value)
+    rebuilt.attrs = merged
+    return rebuilt
+
+
+def finalize_rebuilt(
+    origin: pd.DataFrame | pd.Series,
+    rebuilt: pd.DataFrame | pd.Series,
+    method_attrs: dict,
+) -> pd.DataFrame | pd.Series:
+    """Propagate metadata from ``origin`` onto a newly built pandas object.
+
+    ``origin`` is only read. Keys present in ``method_attrs`` win over the
+    caller's ``attrs``. The mapping on the result is not shared with either.
+
+    Args:
+        origin: Object the registered method was called on.
+        rebuilt: New DataFrame or Series created from the method result.
+        method_attrs: ``attrs`` from the object the method returned.
 
     Returns:
         ``rebuilt`` after ``__finalize__``.
@@ -184,12 +221,14 @@ def finalize_rebuilt(
     if not isinstance(finalized, (pd.DataFrame, pd.Series)) or finalized is origin:
         # ``__finalize__`` did not return the new object. Fill metadata on
         # ``rebuilt`` so the caller does not receive ``origin`` or ``None``.
-        return copy_unset_metadata(
+        filled = copy_unset_metadata(
             origin,
             rebuilt,
             copy_attrs=not is_exact_pandas_type(origin),
+            owned=True,
         )
-    return detach_shared_attrs(origin, finalized)
+        return overlay_method_attrs(origin, filled, method_attrs)
+    return overlay_method_attrs(origin, finalized, method_attrs)
 
 
 def rebuild_with_constructor(
@@ -200,20 +239,28 @@ def rebuild_with_constructor(
 
     Subclasses that follow the pandas ``_constructor`` convention get their
     type back. The constructor's return value is used as-is when it is not
-    a DataFrame or Series, and the caller keeps the original result.
+    a DataFrame or Series, and the caller keeps the original result. If the
+    constructor or finalizer raises, ``keep_method_result`` is returned so
+    the method's object can be passed through unchanged.
 
     Args:
         origin: Subclass instance the method was called on.
         result: DataFrame or Series returned by the method.
 
     Returns:
-        The rebuilt object, or ``None`` when the constructor does not
-        produce a new DataFrame or Series.
+        The rebuilt object, ``None`` when the constructor does not produce
+        a new DataFrame or Series, or ``keep_method_result`` when building
+        that object fails.
     """
     constructor = origin._constructor
     if not callable(constructor):
         return None
-    rebuilt = constructor(result)
+    raw_attrs = getattr(result, "attrs", None)
+    method_attrs = deepcopy(raw_attrs) if isinstance(raw_attrs, dict) else {}
+    try:
+        rebuilt = constructor(result)
+    except Exception:
+        return keep_method_result
     if rebuilt is origin or not isinstance(rebuilt, (pd.DataFrame, pd.Series)):
         return None
     # A subclass that does not override ``_constructor`` gets a plain
@@ -221,7 +268,53 @@ def rebuild_with_constructor(
     # its attrs and flags are not discarded, and copy metadata onto it.
     if is_exact_pandas_type(rebuilt) and type(rebuilt) is type(result):
         return None
-    return finalize_rebuilt(origin, rebuilt)
+    try:
+        return finalize_rebuilt(origin, rebuilt, method_attrs)
+    except Exception:
+        return keep_method_result
+
+
+def copy_for_metadata(
+    result: pd.DataFrame | pd.Series,
+) -> pd.DataFrame | pd.Series | None:
+    """Return a shallow copy that can take metadata without changing ``result``.
+
+    Pandas' copy already gives the new object its own ``attrs`` dict. When
+    it does not, the shared dict is deep-copied here. A copy that fails or
+    comes back as ``result`` itself is reported as ``None`` so the caller
+    can leave the method's object alone.
+
+    Args:
+        result: DataFrame or Series returned by the method.
+
+    Returns:
+        A distinct DataFrame or Series, or ``None`` when one cannot be made.
+    """
+    try:
+        copied = result.copy(deep=False)
+    except Exception:
+        return None
+    if copied is result or not isinstance(copied, (pd.DataFrame, pd.Series)):
+        return None
+    # Pandas ``__finalize__`` writes ``None`` for every listed name. Drop
+    # names the method's object never had so a copy does not invent them.
+    for name in metadata_names(copied):
+        if name == "attrs" or attribute_is_set(result, name):
+            continue
+        if name not in copied.__dict__ or copied.__dict__[name] is not None:
+            continue
+        object.__delattr__(copied, name)
+    copied_attrs = getattr(copied, "attrs", None)
+    source_attrs = getattr(result, "attrs", None)
+    # ``copy`` may reuse the dict or shallow-copy it, which still shares
+    # nested values such as lists. Replace a matching mapping.
+    if (
+        isinstance(copied_attrs, dict)
+        and isinstance(source_attrs, dict)
+        and attrs_match(source_attrs, copied_attrs)
+    ):
+        copied.attrs = deepcopy(source_attrs)
+    return copied
 
 
 def copy_unset_metadata(
@@ -229,44 +322,56 @@ def copy_unset_metadata(
     result: pd.DataFrame | pd.Series,
     *,
     copy_attrs: bool,
+    owned: bool = False,
 ) -> pd.DataFrame | pd.Series:
     """Copy metadata ``origin`` has and ``result`` does not.
 
-    Values the method already set are left alone, except a ``None`` that
-    pandas uses when an intermediate frame did not have the attribute.
-    That ``None`` is replaced when the caller has a value. ``attrs`` are
-    copied only when ``copy_attrs`` is true and ``result.attrs`` is empty
-    or still the caller's dictionary, and the copy is deep so the input
-    dictionary is not shared. Other ``_metadata`` values are assigned by
-    reference, matching pandas ``__finalize__``.
+    The writes land on a shallow copy of ``result``. The object the method
+    returned is not modified, so an argument or a cached frame handed back
+    by the method stays as it was. Values the method already set are left
+    alone, except a ``None`` that pandas uses when an intermediate frame
+    did not have the attribute. That ``None`` is replaced when the caller
+    has a value. ``attrs`` are copied only when ``copy_attrs`` is true and
+    the copy's ``attrs`` are empty or still the caller's dictionary, and
+    the copy is deep so the input dictionary is not shared. Other
+    ``_metadata`` values are assigned by reference, matching pandas
+    ``__finalize__``.
 
     Args:
         origin: Object the registered method was called on.
         result: DataFrame or Series returned by the method.
         copy_attrs: When ``True``, also fill empty ``attrs`` and a
             permissive duplicate-label flag from ``origin``.
+        owned: When ``True``, ``result`` was just built by this wrapper
+            and may be updated in place if it cannot be copied.
 
     Returns:
-        ``result`` with missing metadata filled in.
+        A copy of ``result`` with missing metadata filled in, or
+        ``result`` itself when it cannot be copied.
     """
-    assign_metadata_names(origin, result)
+    filled = copy_for_metadata(result)
+    if filled is None:
+        if not owned:
+            return result
+        filled = result
+    assign_metadata_names(origin, filled)
     for name in metadata_names(origin):
         if name == "attrs":
             continue
         if not attribute_is_set(origin, name):
             continue
         origin_value = getattr(origin, name)
-        if attribute_is_set(result, name):
+        if attribute_is_set(filled, name):
             # Pandas writes ``None`` when an intermediate frame did not have
             # the attribute. Treat that as missing when the caller has a value.
-            if getattr(result, name) is None and origin_value is not None:
-                object.__setattr__(result, name, origin_value)
+            if getattr(filled, name) is None and origin_value is not None:
+                object.__setattr__(filled, name, origin_value)
             continue
-        object.__setattr__(result, name, origin_value)
+        object.__setattr__(filled, name, origin_value)
     if not copy_attrs:
-        return result
+        return filled
     origin_attrs = getattr(origin, "attrs", None)
-    result_attrs = getattr(result, "attrs", None)
+    result_attrs = getattr(filled, "attrs", None)
     shared_or_empty = result_attrs is origin_attrs or not result_attrs
     if (
         isinstance(origin_attrs, dict)
@@ -274,15 +379,15 @@ def copy_unset_metadata(
         and isinstance(result_attrs, dict)
         and shared_or_empty
     ):
-        result.attrs = deepcopy(origin_attrs)
+        filled.attrs = deepcopy(origin_attrs)
     if (
         hasattr(origin, "flags")
-        and hasattr(result, "flags")
+        and hasattr(filled, "flags")
         and not origin.flags.allows_duplicate_labels
-        and result.flags.allows_duplicate_labels
+        and filled.flags.allows_duplicate_labels
     ):
-        result.flags.allows_duplicate_labels = False
-    return result
+        filled.flags.allows_duplicate_labels = False
+    return filled
 
 
 def metadata_should_propagate(origin: pd.DataFrame | pd.Series) -> bool:
@@ -313,14 +418,18 @@ def preserve_registered_metadata(source: object, result: object) -> object:
     the attributes named in ``_metadata``, and a deep copy of ``attrs``.
 
     The same attributes are filled in when the result is already the
-    subclass but the method did not set them. A DataFrame result from a
-    Series method, and a Series result from a DataFrame method, keep the
-    class the method returned and receive any metadata they do not
-    already have.
+    subclass but the method did not set them. That fill is applied to a
+    copy, so another frame the method returned is not modified. A
+    DataFrame result from a Series method, and a Series result from a
+    DataFrame method, keep the class the method returned and receive any
+    metadata they do not already have.
 
     ``None``, non-pandas results, and the input object itself are
     returned unchanged. Exact ``DataFrame`` and ``Series`` inputs keep
-    the ``attrs`` the method produced. ``source`` is not mutated.
+    the ``attrs`` the method produced. When rebuilding drops those
+    ``attrs``, the method's keys are put back and win over the caller's
+    keys. A constructor or finalizer that raises leaves ``result``
+    unchanged. ``source`` is not mutated.
 
     Args:
         source: Object the registered method was called on.
@@ -348,6 +457,8 @@ def preserve_registered_metadata(source: object, result: object) -> object:
         and issubclass(origin_type, result_type)
     ):
         rebuilt = rebuild_with_constructor(origin, result)
+        if rebuilt is keep_method_result:
+            return result
         if rebuilt is not None:
             return rebuilt
 
@@ -451,6 +562,11 @@ def handle_pandas_extension_call(method, method_signature, obj, args, kwargs):
     Returns:
         The method result. DataFrame and Series results keep metadata
         from the object the method was called on.
+        ``handle_end_method_call`` receives that same object, after
+        metadata preservation. Preservation runs inside the tracing
+        context, so an error there is also passed to ``__exit__``.
+        A subclass constructor or finalizer that raises does not:
+        the method's own result is returned instead.
     """  # noqa: E501
 
     global method_call_ctx_factory
