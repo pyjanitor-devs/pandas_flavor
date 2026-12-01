@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+-   Preserve `_metadata` and `attrs` on DataFrames and Series returned by registered methods. Subclass results are rebuilt with `_constructor` and `__finalize__`. Methods that return `None` or a non-pandas object are unchanged, and the input is not mutated.
+
 ## [v0.8.1] - 2025-11-22
 
 ## [v0.8.0] - 2025-11-22

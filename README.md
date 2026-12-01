@@ -121,6 +121,8 @@ df.row_by_value('x', 10)
 # Name: 0, dtype: int64
 ```
 
+A registered DataFrame or Series method keeps pandas metadata on the object it returns. Called on a subclass, a result of the same kind is rebuilt with that subclass's `_constructor` and `__finalize__`, so the subclass, the attributes listed in `_metadata`, and `attrs` survive the call. A result of the other kind keeps the class the method returned and receives metadata it does not already have. The same applies to DataFrameGroupBy and SeriesGroupBy methods, using the grouped object. Results that are `None` or not a DataFrame or Series are returned as the method produced them. The object the method was called on is not modified. An exact `DataFrame` or `Series` keeps the `attrs` the method itself set.
+
 ## Registered methods tracing
 
 The pandas_flavor 0.5.0 release introduced [tracing of the registered method calls](/docs/tracing_ext.md). Now it is possible to add additional run-time logic around registered method execution which can be used for some support tasks. This extension was introduced

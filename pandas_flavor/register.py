@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import inspect
 import warnings
+from collections.abc import Sequence
+from copy import deepcopy
 from functools import wraps
 
+import pandas as pd
 from pandas.api.extensions import (
     register_dataframe_accessor,
     register_series_accessor,
@@ -14,6 +17,376 @@ from pandas.core.groupby.generic import DataFrameGroupBy, SeriesGroupBy
 from pandas.util._exceptions import find_stack_level
 
 method_call_ctx_factory = None
+
+
+def metadata_names(obj: object) -> list[str]:
+    """Return the ``_metadata`` names declared on ``obj``.
+
+    Args:
+        obj: Object whose ``_metadata`` attribute should be read.
+            The class list and a per-instance list are both accepted.
+
+    Returns:
+        Attribute names stored in ``_metadata``, excluding non-strings.
+    """
+    names = getattr(obj, "_metadata", ())
+    if isinstance(names, (str, bytes)) or not isinstance(names, Sequence):
+        return []
+    return [name for name in names if isinstance(name, str)]
+
+
+def frame_for_registered_method(
+    source: object,
+) -> pd.DataFrame | pd.Series | None:
+    """Return the DataFrame or Series a registered method was called on.
+
+    GroupBy methods are registered on the grouper, so the frame is the
+    public ``obj`` attribute. A column named ``obj`` is left untouched
+    because DataFrame and Series inputs are returned directly.
+
+    Args:
+        source: Object passed to the registered function.
+
+    Returns:
+        The DataFrame or Series that carries metadata, or ``None`` when
+        ``source`` has no pandas frame.
+    """
+    if isinstance(source, (pd.DataFrame, pd.Series)):
+        return source
+    grouped = getattr(source, "obj", None)
+    if isinstance(grouped, (pd.DataFrame, pd.Series)):
+        return grouped
+    return None
+
+
+def is_exact_pandas_type(obj: pd.DataFrame | pd.Series) -> bool:
+    """Return whether ``obj`` is an exact DataFrame or Series.
+
+    Args:
+        obj: Pandas object to test.
+
+    Returns:
+        ``True`` when the type is ``pandas.DataFrame`` or ``pandas.Series``
+        rather than a subclass.
+    """
+    return type(obj) is pd.DataFrame or type(obj) is pd.Series
+
+
+def attribute_is_set(obj: object, name: str) -> bool:
+    """Return whether ``name`` can be read from ``obj``.
+
+    Args:
+        obj: Object to inspect.
+        name: Attribute name.
+
+    Returns:
+        ``False`` when reading ``name`` raises ``AttributeError``.
+    """
+    try:
+        getattr(obj, name)
+    except AttributeError:
+        return False
+    return True
+
+
+def assign_metadata_names(
+    origin: pd.DataFrame | pd.Series,
+    result: pd.DataFrame | pd.Series,
+) -> None:
+    """Give ``result`` the ``_metadata`` names declared on ``origin``.
+
+    Pandas ``__finalize__`` copies a name only when both objects list it.
+    A per-instance list on ``origin`` is copied onto ``result`` so those
+    names are included. The class list is left in place when it already
+    matches.
+
+    Args:
+        origin: Object the registered method was called on.
+        result: Object that should advertise the same metadata names.
+    """
+    origin_names = metadata_names(origin)
+    result_names = metadata_names(result)
+    if origin_names == result_names:
+        return
+    merged = list(dict.fromkeys([*result_names, *origin_names]))
+    object.__setattr__(result, "_metadata", merged)
+
+
+def detach_shared_attrs(
+    origin: pd.DataFrame | pd.Series,
+    result: pd.DataFrame | pd.Series,
+) -> pd.DataFrame | pd.Series:
+    """Deep-copy ``attrs`` when ``result`` still shares ``origin``'s dict.
+
+    Pandas ``__finalize__`` already deep-copies ``attrs``. This guards
+    older pandas versions that assigned the same dictionary, so later
+    edits to the result do not change the input.
+
+    Args:
+        origin: Object the attributes were copied from.
+        result: Object that received the copy.
+
+    Returns:
+        ``result``.
+    """
+    origin_attrs = getattr(origin, "attrs", None)
+    result_attrs = getattr(result, "attrs", None)
+    # ``__finalize__`` may reuse the dict or shallow-copy it, which still
+    # shares nested values such as lists. Replace a matching mapping with
+    # a deep copy so later edits do not change the input.
+    if (
+        isinstance(origin_attrs, dict)
+        and origin_attrs
+        and isinstance(result_attrs, dict)
+        and attrs_match(origin_attrs, result_attrs)
+    ):
+        result.attrs = deepcopy(origin_attrs)
+    return result
+
+
+def attrs_match(origin_attrs: dict, result_attrs: dict) -> bool:
+    """Return whether two ``attrs`` mappings are the same object or equal.
+
+    Args:
+        origin_attrs: Attributes from the calling object.
+        result_attrs: Attributes on the method result.
+
+    Returns:
+        ``True`` when the mappings are identical or compare equal.
+        Comparison errors count as not equal.
+    """
+    if origin_attrs is result_attrs:
+        return True
+    try:
+        compared = result_attrs == origin_attrs
+    except (ValueError, TypeError):
+        return False
+    return compared is True
+
+
+def finalize_rebuilt(
+    origin: pd.DataFrame | pd.Series,
+    rebuilt: pd.DataFrame | pd.Series,
+) -> pd.DataFrame | pd.Series:
+    """Propagate metadata from ``origin`` onto a newly built pandas object.
+
+    ``origin`` is only read. ``attrs`` on the result are a deep copy.
+
+    Args:
+        origin: Object the registered method was called on.
+        rebuilt: New DataFrame or Series created from the method result.
+
+    Returns:
+        ``rebuilt`` after ``__finalize__``.
+    """
+    assign_metadata_names(origin, rebuilt)
+    finalized = rebuilt.__finalize__(origin)
+    if not isinstance(finalized, (pd.DataFrame, pd.Series)) or finalized is origin:
+        # ``__finalize__`` did not return the new object. Fill metadata on
+        # ``rebuilt`` so the caller does not receive ``origin`` or ``None``.
+        return copy_unset_metadata(
+            origin,
+            rebuilt,
+            copy_attrs=not is_exact_pandas_type(origin),
+        )
+    return detach_shared_attrs(origin, finalized)
+
+
+def rebuild_with_constructor(
+    origin: pd.DataFrame | pd.Series,
+    result: pd.DataFrame | pd.Series,
+) -> pd.DataFrame | pd.Series | None:
+    """Rebuild ``result`` with ``origin._constructor`` and finalize it.
+
+    Subclasses that follow the pandas ``_constructor`` convention get their
+    type back. The constructor's return value is used as-is when it is not
+    a DataFrame or Series, and the caller keeps the original result.
+
+    Args:
+        origin: Subclass instance the method was called on.
+        result: DataFrame or Series returned by the method.
+
+    Returns:
+        The rebuilt object, or ``None`` when the constructor does not
+        produce a new DataFrame or Series.
+    """
+    constructor = origin._constructor
+    if not callable(constructor):
+        return None
+    rebuilt = constructor(result)
+    if rebuilt is origin or not isinstance(rebuilt, (pd.DataFrame, pd.Series)):
+        return None
+    # A subclass that does not override ``_constructor`` gets a plain
+    # DataFrame or Series back. Keep the method's object in that case so
+    # its attrs and flags are not discarded, and copy metadata onto it.
+    if is_exact_pandas_type(rebuilt) and type(rebuilt) is type(result):
+        return None
+    return finalize_rebuilt(origin, rebuilt)
+
+
+def copy_unset_metadata(
+    origin: pd.DataFrame | pd.Series,
+    result: pd.DataFrame | pd.Series,
+    *,
+    copy_attrs: bool,
+) -> pd.DataFrame | pd.Series:
+    """Copy metadata ``origin`` has and ``result`` does not.
+
+    Values the method already set are left alone, except a ``None`` that
+    pandas uses when an intermediate frame did not have the attribute.
+    That ``None`` is replaced when the caller has a value. ``attrs`` are
+    copied only when ``copy_attrs`` is true and ``result.attrs`` is empty
+    or still the caller's dictionary, and the copy is deep so the input
+    dictionary is not shared. Other ``_metadata`` values are assigned by
+    reference, matching pandas ``__finalize__``.
+
+    Args:
+        origin: Object the registered method was called on.
+        result: DataFrame or Series returned by the method.
+        copy_attrs: When ``True``, also fill empty ``attrs`` and a
+            permissive duplicate-label flag from ``origin``.
+
+    Returns:
+        ``result`` with missing metadata filled in.
+    """
+    assign_metadata_names(origin, result)
+    for name in metadata_names(origin):
+        if name == "attrs":
+            continue
+        if not attribute_is_set(origin, name):
+            continue
+        origin_value = getattr(origin, name)
+        if attribute_is_set(result, name):
+            # Pandas writes ``None`` when an intermediate frame did not have
+            # the attribute. Treat that as missing when the caller has a value.
+            if getattr(result, name) is None and origin_value is not None:
+                object.__setattr__(result, name, origin_value)
+            continue
+        object.__setattr__(result, name, origin_value)
+    if not copy_attrs:
+        return result
+    origin_attrs = getattr(origin, "attrs", None)
+    result_attrs = getattr(result, "attrs", None)
+    shared_or_empty = result_attrs is origin_attrs or not result_attrs
+    if (
+        isinstance(origin_attrs, dict)
+        and origin_attrs
+        and isinstance(result_attrs, dict)
+        and shared_or_empty
+    ):
+        result.attrs = deepcopy(origin_attrs)
+    if (
+        hasattr(origin, "flags")
+        and hasattr(result, "flags")
+        and not origin.flags.allows_duplicate_labels
+        and result.flags.allows_duplicate_labels
+    ):
+        result.flags.allows_duplicate_labels = False
+    return result
+
+
+def metadata_should_propagate(origin: pd.DataFrame | pd.Series) -> bool:
+    """Return whether ``origin`` has metadata worth copying.
+
+    Exact DataFrame and Series instances keep the ``attrs`` their method
+    produced. They still propagate a ``_metadata`` list set on the
+    instance itself. Subclasses always propagate.
+
+    Args:
+        origin: Object the registered method was called on.
+
+    Returns:
+        ``True`` when metadata should be copied onto the result.
+    """
+    if not is_exact_pandas_type(origin):
+        return True
+    return metadata_names(origin) != metadata_names(type(origin))
+
+
+def preserve_registered_metadata(source: object, result: object) -> object:
+    """Preserve pandas metadata on a registered method's return value.
+
+    When ``source`` is a DataFrame or Series subclass (or a GroupBy of
+    one) and ``result`` is a DataFrame or Series of the same kind whose
+    type dropped that subclass, the result is rebuilt with
+    ``_constructor`` and ``__finalize__``. That restores the subclass,
+    the attributes named in ``_metadata``, and a deep copy of ``attrs``.
+
+    The same attributes are filled in when the result is already the
+    subclass but the method did not set them. A DataFrame result from a
+    Series method, and a Series result from a DataFrame method, keep the
+    class the method returned and receive any metadata they do not
+    already have.
+
+    ``None``, non-pandas results, and the input object itself are
+    returned unchanged. Exact ``DataFrame`` and ``Series`` inputs keep
+    the ``attrs`` the method produced. ``source`` is not mutated.
+
+    Args:
+        source: Object the registered method was called on.
+        result: Value returned by the method.
+
+    Returns:
+        ``result``, or a metadata-preserving DataFrame or Series built
+        from it.
+    """
+    if result is None or result is source:
+        return result
+
+    origin = frame_for_registered_method(source)
+    if origin is None or result is origin:
+        return result
+    if not isinstance(result, (pd.DataFrame, pd.Series)):
+        return result
+
+    same_kind = isinstance(origin, pd.DataFrame) is isinstance(result, pd.DataFrame)
+    origin_type = type(origin)
+    result_type = type(result)
+    if (
+        same_kind
+        and origin_type is not result_type
+        and issubclass(origin_type, result_type)
+    ):
+        rebuilt = rebuild_with_constructor(origin, result)
+        if rebuilt is not None:
+            return rebuilt
+
+    if not metadata_should_propagate(origin):
+        return result
+    return copy_unset_metadata(
+        origin,
+        result,
+        copy_attrs=not is_exact_pandas_type(origin),
+    )
+
+
+def call_registered_method(
+    method,
+    method_signature: inspect.Signature,
+    pandas_obj: object,
+    args: tuple,
+    kwargs: dict,
+) -> object:
+    """Call a registered method and preserve metadata on its result.
+
+    Args:
+        method: Callable registered as a pandas method.
+        method_signature: Signature of ``method``.
+        pandas_obj: Object the method was called on.
+        args: Positional arguments supplied by the caller.
+        kwargs: Keyword arguments supplied by the caller.
+
+    Returns:
+        The method result, with metadata preserved when that result is a
+        DataFrame or Series.
+    """
+    global method_call_ctx_factory
+    if method_call_ctx_factory is None:
+        result = method(pandas_obj, *args, **kwargs)
+        return preserve_registered_metadata(pandas_obj, result)
+    return handle_pandas_extension_call(
+        method, method_signature, pandas_obj, args, kwargs
+    )
 
 
 def handle_pandas_extension_call(method, method_signature, obj, args, kwargs):
@@ -76,7 +449,8 @@ def handle_pandas_extension_call(method, method_signature, obj, args, kwargs):
         kwargs: The keyword arguments to pass to the registered method.
 
     Returns:
-        object`: The result of calling of the method.
+        The method result. DataFrame and Series results keep metadata
+        from the object the method was called on.
     """  # noqa: E501
 
     global method_call_ctx_factory
@@ -96,6 +470,8 @@ def handle_pandas_extension_call(method, method_signature, obj, args, kwargs):
 
             ret = method(obj, *args, **kwargs)
 
+        ret = preserve_registered_metadata(obj, ret)
+        if method_call_ctx is not None:
             method_call_ctx.handle_end_method_call(ret)
 
         return ret
@@ -156,11 +532,7 @@ def register_dataframe_method(method):
                 Returns:
                     object: The result of calling of the method.
                 """
-                global method_call_ctx_factory
-                if method_call_ctx_factory is None:
-                    return method(self._obj, *args, **kwargs)
-
-                return handle_pandas_extension_call(
+                return call_registered_method(
                     method, method_signature, self._obj, args, kwargs
                 )
 
@@ -218,11 +590,7 @@ def register_series_method(method):
                 Returns:
                     object: The result of calling of the method.
                 """
-                global method_call_ctx_factory
-                if method_call_ctx_factory is None:
-                    return method(self._obj, *args, **kwargs)
-
-                return handle_pandas_extension_call(
+                return call_registered_method(
                     method, method_signature, self._obj, args, kwargs
                 )
 
@@ -414,11 +782,7 @@ def register_dataframe_groupby_method(method):
                 Returns:
                     object: The result of calling of the method.
                 """
-                global method_call_ctx_factory
-                if method_call_ctx_factory is None:
-                    return method(self._obj, *args, **kwargs)
-
-                return handle_pandas_extension_call(
+                return call_registered_method(
                     method, method_signature, self._obj, args, kwargs
                 )
 
@@ -486,11 +850,7 @@ def register_series_groupby_method(method):
                 Returns:
                     object: The result of calling of the method.
                 """
-                global method_call_ctx_factory
-                if method_call_ctx_factory is None:
-                    return method(self._obj, *args, **kwargs)
-
-                return handle_pandas_extension_call(
+                return call_registered_method(
                     method, method_signature, self._obj, args, kwargs
                 )
 
