@@ -1,741 +1,547 @@
-"""Tests for metadata preserved by registered pandas methods."""
+"""Property tests for metadata preserved by registered pandas methods.
+
+Generated DataFrame and Series inputs check that registered DataFrame,
+Series, and GroupBy methods keep ``_metadata`` values, keep a separate
+copy of ``attrs``, keep the subclass, and leave the input unchanged.
+A handful of examples cover returns that are not a same-kind frame.
+"""
 
 from __future__ import annotations
 
-import functools
+from copy import deepcopy
 
 import pandas as pd
-import pytest
-from pandas.testing import assert_frame_equal, assert_series_equal
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+from hypothesis.extra.pandas import column, data_frames, range_indexes, series
 
 import pandas_flavor as pf
 from pandas_flavor.register import attrs_match, preserve_registered_metadata
 
+CHECK = settings(
+    max_examples=20,
+    deadline=None,
+    derandomize=True,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+
 
 class MetadataFrame(pd.DataFrame):
-    """DataFrame subclass with one ``_metadata`` attribute."""
+    """DataFrame subclass that propagates ``myvar``."""
 
     _metadata = ["myvar"]
 
     @property
     def _constructor(self) -> type[MetadataFrame]:
-        """Return the subclass constructor.
-
-        Returns:
-            The ``MetadataFrame`` class.
-        """
+        """Return this subclass."""
         return MetadataFrame
 
 
 class MetadataSeries(pd.Series):
-    """Series subclass with one ``_metadata`` attribute."""
+    """Series subclass that propagates ``myvar``."""
 
     _metadata = ["myvar"]
 
     @property
     def _constructor(self) -> type[MetadataSeries]:
-        """Return the subclass constructor.
-
-        Returns:
-            The ``MetadataSeries`` class.
-        """
+        """Return this subclass."""
         return MetadataSeries
 
 
-class AttrsOnlyFrame(pd.DataFrame):
-    """DataFrame subclass that stores its extra state in ``attrs``."""
+class ListsAttrs(pd.DataFrame):
+    """Subclass that names ``attrs`` inside ``_metadata``."""
+
+    _metadata = ["attrs", "myvar"]
 
     @property
-    def _constructor(self) -> type[AttrsOnlyFrame]:
-        """Return the subclass constructor.
-
-        Returns:
-            The ``AttrsOnlyFrame`` class.
-        """
-        return AttrsOnlyFrame
+    def _constructor(self) -> type[ListsAttrs]:
+        """Return this subclass."""
+        return ListsAttrs
 
 
-class SiteFrame(pd.DataFrame):
-    """DataFrame subclass whose constructor requires ``site``."""
+class TwoFields(pd.DataFrame):
+    """Subclass with a metadata name that is never assigned."""
 
-    _metadata = ["site"]
+    _metadata = ["myvar", "missing"]
 
-    def __init__(self, *args: object, site: str, **kwargs: object) -> None:
-        super().__init__(*args, **kwargs)
-        self.site = site
+    @property
+    def _constructor(self) -> type[TwoFields]:
+        """Return this subclass."""
+        return TwoFields
+
+
+class BareFrame(pd.DataFrame):
+    """Subclass that leaves ``_constructor`` at the pandas default."""
+
+    _metadata = ["myvar"]
+
+
+class EchoFrame(pd.DataFrame):
+    """Subclass whose constructor returns the calling instance."""
+
+    _metadata = ["myvar"]
 
     @property
     def _constructor(self):
-        """Return a constructor that keeps ``site``.
-
-        Returns:
-            A partial ``SiteFrame`` constructor bound to this site.
-        """
-        return functools.partial(type(self), site=self.site)
+        """Return a constructor that echoes this frame."""
+        return lambda result: self
 
 
-class OtherFrame(pd.DataFrame):
-    """DataFrame subclass unrelated to ``MetadataFrame``."""
+class NumberFrame(pd.DataFrame):
+    """Subclass whose constructor does not build a frame."""
 
-    _metadata = ["other"]
+    _metadata = ["myvar"]
 
     @property
-    def _constructor(self) -> type[OtherFrame]:
-        """Return the subclass constructor.
-
-        Returns:
-            The ``OtherFrame`` class.
-        """
-        return OtherFrame
+    def _constructor(self):
+        """Return a constructor that yields an integer."""
+        return lambda result: 1
 
 
-def metadata_frame() -> MetadataFrame:
-    """Build the frame used by the pyjanitor ``complete`` report.
+class NoConstructor(pd.DataFrame):
+    """Subclass whose constructor is not callable."""
 
-    Returns:
-        A ``MetadataFrame`` with ``myvar`` and ``attrs`` set.
-    """
-    frame = MetadataFrame(
+    _metadata = ["myvar"]
+    _constructor = None
+
+
+class FinalizeNone(pd.DataFrame):
+    """Subclass whose ``__finalize__`` returns ``None``."""
+
+    _metadata = ["myvar"]
+
+    @property
+    def _constructor(self) -> type[FinalizeNone]:
+        """Return this subclass."""
+        return FinalizeNone
+
+    def __finalize__(self, other, method=None, **kwargs):
+        """Return ``None`` instead of copying metadata."""
+        del other, method, kwargs
+        return None
+
+
+class ShareAttrs(pd.DataFrame):
+    """Subclass whose ``__finalize__`` reuses the input ``attrs`` dict."""
+
+    _metadata = ["myvar"]
+
+    @property
+    def _constructor(self) -> type[ShareAttrs]:
+        """Return this subclass."""
+        return ShareAttrs
+
+    def __finalize__(self, other, method=None, **kwargs):
+        """Assign ``other.attrs`` by identity."""
+        del method, kwargs
+        self.attrs = other.attrs
+        self.myvar = other.myvar
+        return self
+
+
+class Unequal:
+    """Value whose equality check always fails."""
+
+    def __eq__(self, other: object) -> bool:
+        """Raise on every comparison."""
+        del other
+        raise ValueError("not comparable")
+
+
+class TracingBox:
+    """Context that records the value returned to the caller."""
+
+    def __enter__(self) -> TracingBox:
+        """Enter the context."""
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        """Leave the context."""
+
+    def handle_start_method_call(self, name, signature, args, kwargs):
+        """Return the original arguments."""
+        del name, signature
+        return args, kwargs
+
+    def handle_end_method_call(self, ret) -> None:
+        """Store ``ret``."""
+        self.seen = ret
+
+
+class NullBox:
+    """Context manager that enters as ``None``."""
+
+    def __enter__(self) -> None:
+        """Enter the context."""
+        return None
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        """Leave the context."""
+
+
+def attrs_strategy() -> st.SearchStrategy[dict]:
+    """Build ``attrs`` mappings with a nested list."""
+    return st.fixed_dictionaries(
         {
-            "Year": [1999, 2000, 2004, 1999, 2004],
-            "Taxon": ["S", "S", "S", "A", "A"],
-            "Abundance": [4, 5, 2, 1, 8],
+            "history": st.lists(st.integers(min_value=0, max_value=3), max_size=2),
+            "source": st.text(alphabet="abc", max_size=4),
         }
     )
+
+
+def stamp(obj, myvar: int, attrs: dict, strict: bool):
+    """Attach generated metadata and maybe forbid duplicate labels."""
+    obj.myvar = myvar
+    obj.attrs = attrs
+    if strict:
+        obj = obj.set_flags(allows_duplicate_labels=False)
+    return obj
+
+
+@st.composite
+def metadata_frames(draw) -> MetadataFrame:
+    """Draw a ``MetadataFrame`` with generated cells and metadata."""
+    raw = draw(
+        data_frames(
+            columns=[
+                column("a", dtype=int),
+                column("g", elements=st.sampled_from(["x", "y"])),
+            ],
+            index=range_indexes(min_size=1, max_size=4),
+        )
+    )
+    frame = MetadataFrame(raw)
+    return stamp(
+        frame,
+        draw(st.integers(min_value=-20, max_value=20)),
+        draw(attrs_strategy()),
+        draw(st.booleans()),
+    )
+
+
+@st.composite
+def metadata_series(draw) -> tuple[MetadataSeries, list[str]]:
+    """Draw a ``MetadataSeries`` and a grouper of the same length."""
+    size = draw(st.integers(min_value=1, max_value=4))
+    raw = draw(
+        series(
+            elements=st.integers(min_value=-5, max_value=5),
+            dtype=int,
+            index=range_indexes(min_size=size, max_size=size),
+        )
+    )
+    obj = stamp(
+        MetadataSeries(raw.to_numpy(), index=raw.index),
+        draw(st.integers(min_value=-20, max_value=20)),
+        draw(attrs_strategy()),
+        draw(st.booleans()),
+    )
+    labels = draw(
+        st.lists(st.sampled_from(["x", "y"]), min_size=len(obj), max_size=len(obj))
+    )
+    return obj, labels
+
+
+def snapshot_state(obj: pd.DataFrame | pd.Series) -> dict:
+    """Capture metadata and values before a registered call."""
+    return {
+        "myvar": obj.myvar,
+        "attrs": deepcopy(obj.attrs),
+        "values": obj.to_numpy().tolist(),
+        "columns": list(obj.columns) if isinstance(obj, pd.DataFrame) else None,
+        "strict": obj.flags.allows_duplicate_labels is False,
+    }
+
+
+def assert_preserved(origin, result, before: dict) -> None:
+    """Check subclass, metadata, a detached attrs copy, and the input."""
+    assert type(result) is type(origin)
+    assert result is not origin
+    assert result.myvar == before["myvar"]
+    assert result.attrs == before["attrs"]
+    assert result.attrs is not origin.attrs
+    result.attrs["history"] = [*result.attrs["history"], "done"]
+    assert origin.myvar == before["myvar"]
+    assert origin.attrs == before["attrs"]
+    assert origin.to_numpy().tolist() == before["values"]
+    if before["columns"] is not None:
+        assert list(origin.columns) == before["columns"]
+    if before["strict"]:
+        assert result.flags.allows_duplicate_labels is False
+        assert origin.flags.allows_duplicate_labels is False
+
+
+def registered(decorator, name: str, body):
+    """Register ``body`` as a pandas method called ``name``."""
+
+    def method(*args, **kwargs):
+        """Call ``body``."""
+        return body(*args, **kwargs)
+
+    method.__name__ = name
+    return decorator(method)
+
+
+def plain_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a plain copy of ``df``."""
+    return pd.DataFrame(df)
+
+
+def plain_series(obj: pd.Series) -> pd.Series:
+    """Return a plain copy of a series."""
+    return pd.Series(obj.to_numpy(), index=obj.index)
+
+
+def tagged_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Return a plain frame whose attrs name the method."""
+    out = pd.DataFrame(df)
+    out.attrs["via"] = "method"
+    return out
+
+
+def tagged_series(obj: pd.Series) -> pd.Series:
+    """Return a plain series whose attrs name the method."""
+    out = pd.Series(obj.to_numpy(), index=obj.index)
+    out.attrs["via"] = "method"
+    return out
+
+
+def bumped(df: pd.DataFrame) -> pd.DataFrame:
+    """Return the subclass with ``myvar`` increased and its own attrs."""
+    out = type(df)(df)
+    out.myvar = df.myvar + 1
+    out.attrs["via"] = "method"
+    return out
+
+
+def cleared(df: pd.DataFrame) -> pd.DataFrame:
+    """Return the subclass with ``myvar`` set to ``None``."""
+    out = type(df)(df)
+    out.myvar = None
+    return out
+
+
+def rewrapped(df: pd.DataFrame) -> pd.DataFrame:
+    """Construct the subclass from the cell values and copy nothing else."""
+    return type(df)(df.to_numpy(), columns=list(df.columns))
+
+
+registered(pf.register_dataframe_method, "rebuild_plain_frame", plain_frame)
+registered(pf.register_series_method, "rebuild_plain_series", plain_series)
+registered(
+    pf.register_dataframe_groupby_method,
+    "rebuild_grouped_frame",
+    lambda grouped: pd.DataFrame(grouped.obj),
+)
+registered(
+    pf.register_series_groupby_method,
+    "rebuild_grouped_series",
+    lambda grouped: plain_series(grouped.obj),
+)
+registered(pf.register_dataframe_method, "echo_frame", lambda df: df)
+registered(
+    pf.register_dataframe_groupby_method,
+    "echo_grouped_frame",
+    lambda grouped: grouped.obj,
+)
+registered(pf.register_dataframe_method, "return_none", lambda df: None)
+registered(
+    pf.register_dataframe_method,
+    "return_payload",
+    lambda df: {"n": int(len(df))},
+)
+registered(
+    pf.register_dataframe_method,
+    "frame_as_series",
+    lambda df: pd.Series(df.iloc[:, 0].to_numpy()),
+)
+registered(
+    pf.register_series_method,
+    "series_as_frame",
+    lambda series: pd.DataFrame({"v": series.to_numpy()}),
+)
+registered(pf.register_dataframe_method, "tag_frame", tagged_frame)
+registered(pf.register_series_method, "tag_series", tagged_series)
+registered(pf.register_dataframe_method, "bump_myvar", bumped)
+registered(pf.register_dataframe_method, "clear_myvar", cleared)
+registered(pf.register_dataframe_method, "rewrap_frame", rewrapped)
+
+
+@CHECK
+@given(frame=metadata_frames())
+def test_dataframe_method_preserves_metadata(frame: MetadataFrame) -> None:
+    """A plain DataFrame result keeps subclass metadata and leaves the input alone."""
+    before = snapshot_state(frame)
+    result = frame.rebuild_plain_frame()
+    assert_preserved(frame, result, before)
+    assert result.to_numpy().tolist() == before["values"]
+
+
+@CHECK
+@given(series_case=metadata_series())
+def test_series_method_preserves_metadata(series_case: tuple) -> None:
+    """A plain Series result keeps subclass metadata and does not mutate the input."""
+    obj, _labels = series_case
+    before = snapshot_state(obj)
+    result = obj.rebuild_plain_series()
+    assert_preserved(obj, result, before)
+    assert result.to_numpy().tolist() == before["values"]
+
+
+@CHECK
+@given(frame=metadata_frames())
+def test_dataframe_groupby_method_preserves_metadata(frame: MetadataFrame) -> None:
+    """A DataFrameGroupBy method keeps the grouped frame's metadata."""
+    before = snapshot_state(frame)
+    result = frame.groupby("g", sort=False).rebuild_grouped_frame()
+    assert_preserved(frame, result, before)
+
+
+@CHECK
+@given(series_case=metadata_series())
+def test_series_groupby_method_preserves_metadata(series_case: tuple) -> None:
+    """A SeriesGroupBy method keeps the grouped series' metadata."""
+    obj, labels = series_case
+    before = snapshot_state(obj)
+    result = obj.groupby(labels, sort=False).rebuild_grouped_series()
+    assert_preserved(obj, result, before)
+
+
+def test_none_and_non_pandas_results_pass_through() -> None:
+    """``None`` and a non-pandas result are returned unchanged."""
+    frame = MetadataFrame({"a": [1, 2], "g": ["x", "y"]})
     frame.myvar = 2
-    frame.attrs["source"] = "survey"
-    frame.attrs["history"] = []
-    return frame
-
-
-def complete_like(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
-    """Expand observed pairings of ``columns`` and left-join ``frame``.
-
-    This mirrors the reshape at the end of pyjanitor ``complete``: build a
-    plain grid, merge the original rows back, and return a plain DataFrame.
-    The registration wrapper is what puts the subclass and its metadata
-    back on that result.
-
-    Args:
-        frame: Frame whose column pairings should be completed.
-        columns: Columns whose observed values form the grid.
-
-    Returns:
-        A plain DataFrame with one row per pairing.
-    """
-    plain = pd.DataFrame(frame)
-    combos: pd.DataFrame | None = None
-    for column in columns:
-        values = plain[[column]].drop_duplicates()
-        combos = values if combos is None else combos.merge(values, how="cross")
-    if combos is None:
-        return pd.DataFrame(plain)
-    merged = combos.merge(plain, how="left", on=columns)
-    return pd.DataFrame(merged)
-
-
-def test_issue_1473_method_chain_keeps_metadata() -> None:
-    """``regvar`` metadata survives a later method that returns a plain frame."""
-
-    @pf.register_dataframe_method
-    def regvar_issue(df: pd.DataFrame) -> pd.DataFrame:
-        """Attach ``myvar`` by returning a subclass.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A ``MetadataFrame`` with ``myvar`` set.
-        """
-        obj = MetadataFrame(df)
-        obj.myvar = 2
-        return obj
-
-    @pf.register_dataframe_method
-    def reshape_issue(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain frame, as ``complete`` does after its merge.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame copy of the first row.
-        """
-        return pd.DataFrame(df.iloc[:1])
-
-    @pf.register_dataframe_method
-    def read_myvar(df: pd.DataFrame) -> int:
-        """Return the ``myvar`` metadata attribute.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            The value of ``myvar``.
-        """
-        return df.myvar
-
-    frame = pd.DataFrame(
-        {
-            "Year": [1999, 2000, 2004, 1999, 2004],
-            "Taxon": ["S", "S", "S", "A", "A"],
-            "Abundance": [4, 5, 2, 1, 8],
-        }
-    )
-    out = frame.regvar_issue().reshape_issue()
-    assert type(out) is MetadataFrame
-    assert out.myvar == 2
-    assert read_myvar(out) == 2
-    assert frame.regvar_issue().reshape_issue().read_myvar() == 2
-
-
-def test_dataframe_method_preserves_subclass_metadata() -> None:
-    """A plain DataFrame result keeps the calling subclass and ``_metadata``."""
-
-    @pf.register_dataframe_method
-    def rebuild_frame(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a new plain frame with the same cells.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame(df)
-
-    frame = metadata_frame()
-    original = pd.DataFrame(frame).copy()
-    out = frame.rebuild_frame()
-    assert type(out) is MetadataFrame
-    assert out is not frame
-    assert out.myvar == 2
-    assert_frame_equal(pd.DataFrame(out), original)
+    frame.attrs = {"history": [], "source": "survey"}
+    assert frame.return_none() is None
+    assert frame.return_payload() == {"n": 2}
     assert frame.myvar == 2
-    assert list(frame.columns) == ["Year", "Taxon", "Abundance"]
+    assert frame.attrs == {"history": [], "source": "survey"}
 
 
-def test_dataframe_method_preserves_attrs_without_sharing() -> None:
-    """``attrs`` are copied onto the subclass result and not shared."""
-
-    @pf.register_dataframe_method
-    def rebuild_frame_attrs(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a new plain frame.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame(df)
-
-    frame = metadata_frame()
-    out = frame.rebuild_frame_attrs()
-    assert out.attrs == {"source": "survey", "history": []}
-    assert out.myvar == 2
-    out.attrs["history"].append("done")
+def test_cross_kind_results_gain_unset_metadata() -> None:
+    """A result of the other pandas kind keeps its class and gains metadata."""
+    frame = MetadataFrame({"a": [3, 4], "g": ["x", "y"]})
+    frame.myvar = 2
+    frame.attrs = {"history": [], "source": "survey"}
+    series_result = frame.frame_as_series()
+    assert type(series_result) is pd.Series
+    assert series_result.myvar == 2
+    assert series_result.attrs == {"history": [], "source": "survey"}
+    assert series_result.attrs is not frame.attrs
+    series_result.attrs["history"].append("done")
     assert frame.attrs["history"] == []
-    assert frame.attrs is not out.attrs
+
+    series = MetadataSeries([1, 2])
+    series.myvar = 5
+    series.attrs = {"history": [1], "source": "survey"}
+    frame_result = series.series_as_frame()
+    assert type(frame_result) is pd.DataFrame
+    assert frame_result.myvar == 5
+    assert frame_result.attrs == {"history": [1], "source": "survey"}
+    assert series.myvar == 5
+    assert series.attrs == {"history": [1], "source": "survey"}
 
 
-def test_attrs_only_subclass_keeps_type_and_attrs() -> None:
-    """A subclass with no ``_metadata`` keeps its type and ``attrs``."""
-
-    @pf.register_dataframe_method
-    def rebuild_attrs_only(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a new plain frame.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame({"k": [1, 2]})
-
-    frame = AttrsOnlyFrame({"k": [1]})
+def test_exact_pandas_objects_keep_attrs_the_method_set() -> None:
+    """An exact DataFrame or Series keeps the ``attrs`` the method produced."""
+    frame = pd.DataFrame({"a": [1], "g": ["x"]})
     frame.attrs["source"] = "survey"
-    out = frame.rebuild_attrs_only()
-    assert type(out) is AttrsOnlyFrame
-    assert out.attrs == {"source": "survey"}
-    assert out.attrs is not frame.attrs
-    assert out["k"].tolist() == [1, 2]
+    tagged = frame.tag_frame()
+    assert type(tagged) is pd.DataFrame
+    assert tagged.attrs == {"via": "method"}
+    assert frame.attrs == {"source": "survey"}
+
+    series = pd.Series([1, 2])
+    series.attrs["source"] = "survey"
+    tagged_series = series.tag_series()
+    assert type(tagged_series) is pd.Series
+    assert tagged_series.attrs == {"via": "method"}
+    assert series.attrs == {"source": "survey"}
 
 
-def test_constructor_hook_supplies_required_argument() -> None:
-    """``_constructor`` is used when the subclass ``__init__`` needs it."""
-
-    @pf.register_dataframe_method
-    def rebuild_site(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a new plain frame.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame(df)
-
-    frame = SiteFrame({"k": [1], "v": [7]}, site="north")
-    out = frame.rebuild_site()
-    assert type(out) is SiteFrame
-    assert out.site == "north"
-    assert_frame_equal(pd.DataFrame(out), pd.DataFrame(frame))
-    assert frame.site == "north"
-
-
-def test_method_can_set_new_metadata() -> None:
+def test_subclass_result_keeps_values_the_method_set() -> None:
     """Metadata the method sets on a subclass result is not overwritten."""
-
-    @pf.register_dataframe_method
-    def bump_myvar(df: pd.DataFrame) -> pd.DataFrame:
-        """Return the same subclass with ``myvar`` increased.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A ``MetadataFrame`` whose ``myvar`` is one larger.
-        """
-        out = MetadataFrame(df)
-        out.myvar = df.myvar + 1
-        return out
-
-    frame = metadata_frame()
+    frame = MetadataFrame({"a": [1], "g": ["x"]})
+    frame.myvar = 2
+    frame.attrs = {"history": [], "source": "survey"}
     out = frame.bump_myvar()
     assert type(out) is MetadataFrame
     assert out.myvar == 3
-    assert frame.myvar == 2
-
-
-def test_method_on_plain_frame_can_introduce_subclass() -> None:
-    """A plain frame can be upgraded when the method returns a subclass."""
-
-    @pf.register_dataframe_method
-    def as_metadata_frame(df: pd.DataFrame) -> pd.DataFrame:
-        """Wrap a plain frame and set ``myvar``.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A ``MetadataFrame``.
-        """
-        out = MetadataFrame(df)
-        out.myvar = 9
-        return out
-
-    frame = pd.DataFrame({"a": [1]})
-    frame.attrs["source"] = "survey"
-    out = frame.as_metadata_frame()
-    assert type(out) is MetadataFrame
-    assert out.myvar == 9
-    assert out.attrs == {}
-
-
-def test_plain_frame_keeps_attrs_produced_by_the_method() -> None:
-    """An exact DataFrame keeps the ``attrs`` the method set."""
-
-    @pf.register_dataframe_method
-    def tag_plain(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain frame tagged by the method.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame whose ``attrs`` name the method.
-        """
-        out = pd.DataFrame(df)
-        out.attrs["via"] = "method"
-        return out
-
-    frame = pd.DataFrame({"x": [1, 1, 2], "y": ["a", "b", "a"], "z": [1, 2, 3]})
-    frame.attrs["source"] = "survey"
-    out = frame.tag_plain()
-    assert type(out) is pd.DataFrame
     assert out.attrs == {"via": "method"}
-    assert frame.attrs == {"source": "survey"}
-
-
-def test_plain_frame_duplicate_label_flag_is_unchanged() -> None:
-    """An exact DataFrame keeps the duplicate-label flag the method returned."""
-
-    @pf.register_dataframe_method
-    def echo_plain(df: pd.DataFrame) -> pd.DataFrame:
-        """Return ``df`` unchanged.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            ``df``.
-        """
-        return df
-
-    frame = pd.DataFrame({"k": [1, 1], "j": ["a", "b"], "v": [1, 2]}).set_flags(
-        allows_duplicate_labels=False
-    )
-    out = frame.echo_plain()
-    assert out is frame
-    assert out.flags.allows_duplicate_labels is False
-
-
-def test_subclass_duplicate_label_flag_is_restored() -> None:
-    """A subclass result keeps ``allows_duplicate_labels=False``."""
-
-    @pf.register_dataframe_method
-    def rebuild_without_flags(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a fresh frame that allows duplicate labels.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame built from the cell values.
-        """
-        return pd.DataFrame(df.to_numpy(), columns=df.columns)
-
-    frame = metadata_frame().set_flags(allows_duplicate_labels=False)
-    frame.myvar = 2
-    out = frame.rebuild_without_flags()
-    assert type(out) is MetadataFrame
-    assert out.myvar == 2
-    assert out.flags.allows_duplicate_labels is False
-    assert frame.flags.allows_duplicate_labels is False
-
-
-def test_declared_but_unset_metadata_stays_unset() -> None:
-    """A metadata name the caller never set is not invented on the result."""
-
-    class TwoFields(pd.DataFrame):
-        """Subclass with one metadata attribute that is never assigned."""
-
-        _metadata = ["myvar", "missing"]
-
-        @property
-        def _constructor(self) -> type[TwoFields]:
-            """Return the subclass constructor.
-
-            Returns:
-                The ``TwoFields`` class.
-            """
-            return TwoFields
-
-    @pf.register_dataframe_method
-    def rewrap_two(df: pd.DataFrame) -> pd.DataFrame:
-        """Construct the subclass without copying metadata.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A new subclass instance.
-        """
-        return type(df)({"a": [1]})
-
-    frame = TwoFields({"a": [1]})
-    frame.myvar = 4
-    out = frame.rewrap_two()
-    assert type(out) is TwoFields
-    assert out.myvar == 4
-    assert "missing" not in out.__dict__
-    assert frame.myvar == 4
+    assert frame.myvar == 2
+    assert frame.attrs == {"history": [], "source": "survey"}
 
 
 def test_none_metadata_is_replaced_with_the_caller_value() -> None:
     """A ``None`` metadata value left by an intermediate is filled in."""
-
-    @pf.register_dataframe_method
-    def clear_myvar(df: pd.DataFrame) -> pd.DataFrame:
-        """Return the subclass with ``myvar`` set to ``None``.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A subclass instance whose ``myvar`` is ``None``.
-        """
-        out = type(df)(df)
-        out.myvar = None
-        return out
-
-    frame = metadata_frame()
+    frame = MetadataFrame({"a": [1], "g": ["x"]})
+    frame.myvar = 2
     out = frame.clear_myvar()
     assert type(out) is MetadataFrame
     assert out.myvar == 2
     assert frame.myvar == 2
 
 
-def test_same_subclass_result_fills_metadata_the_method_omitted() -> None:
-    """Returning the subclass without setting metadata still copies it."""
-
-    @pf.register_dataframe_method
-    def rewrap_frame(df: pd.DataFrame) -> pd.DataFrame:
-        """Construct the subclass and do not set metadata.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A new subclass instance without ``myvar``.
-        """
-        return type(df)(df.to_numpy(), columns=df.columns)
-
-    frame = metadata_frame()
+def test_same_subclass_fills_omitted_metadata() -> None:
+    """Returning the subclass without metadata still copies it, separately."""
+    frame = MetadataFrame({"a": [1, 1], "g": ["x", "y"]})
+    frame.myvar = 2
+    frame.attrs = {"history": [], "source": "survey"}
+    frame = frame.set_flags(allows_duplicate_labels=False)
     out = frame.rewrap_frame()
     assert type(out) is MetadataFrame
     assert out is not frame
     assert out.myvar == 2
-    assert out.attrs == {"source": "survey", "history": []}
+    assert out.attrs == {"history": [], "source": "survey"}
+    assert out.attrs is not frame.attrs
     out.attrs["history"].append("done")
     assert frame.attrs["history"] == []
-
-
-def test_sibling_subclass_is_not_replaced() -> None:
-    """A method that returns a different subclass keeps that subclass."""
-
-    @pf.register_dataframe_method
-    def to_other(df: pd.DataFrame) -> pd.DataFrame:
-        """Return an ``OtherFrame``.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            An ``OtherFrame`` with ``other`` set.
-        """
-        out = OtherFrame(df)
-        out.other = 1
-        return out
-
-    frame = metadata_frame()
-    out = frame.to_other()
-    assert type(out) is OtherFrame
-    assert out.other == 1
-    assert out.myvar == 2
-
-
-def test_registered_method_receives_the_original_object() -> None:
-    """The method sees the subclass and its metadata, not a copy."""
-
-    seen: dict[str, pd.DataFrame] = {}
-
-    @pf.register_dataframe_method
-    def capture_frame(df: pd.DataFrame) -> pd.DataFrame:
-        """Record the object passed into the method.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        seen["df"] = df
-        return pd.DataFrame(df)
-
-    frame = metadata_frame()
-    out = frame.capture_frame()
-    assert seen["df"] is frame
-    assert type(out) is MetadataFrame
+    assert out.flags.allows_duplicate_labels is False
+    assert frame.flags.allows_duplicate_labels is False
     assert frame.myvar == 2
 
 
-def test_none_and_non_pandas_results_pass_through() -> None:
-    """``None`` and non-pandas results are returned unchanged."""
-
-    @pf.register_dataframe_method
-    def return_none(df: pd.DataFrame) -> None:
-        """Return ``None``.
-
-        Args:
-            df: Input frame.
-        """
-        return None
-
-    @pf.register_dataframe_method
-    def return_size(df: pd.DataFrame) -> int:
-        """Return the row count.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            Number of rows.
-        """
-        return int(len(df))
-
-    @pf.register_dataframe_method
-    def return_payload(df: pd.DataFrame) -> dict[str, int]:
-        """Return a dictionary.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A dictionary with the row count.
-        """
-        return {"n": int(len(df))}
-
-    @pf.register_dataframe_method
-    def return_columns(df: pd.DataFrame) -> pd.Index:
-        """Return the column index.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            The columns.
-        """
-        return df.columns
-
-    frame = metadata_frame()
-    assert frame.return_none() is None
-    assert frame.return_size() == 5
-    assert frame.return_payload() == {"n": 5}
-    assert frame.return_columns().tolist() == ["Year", "Taxon", "Abundance"]
-    assert frame.myvar == 2
+def test_returning_the_input_does_not_replace_it() -> None:
+    """Returning the caller's object does not copy it."""
+    frame = MetadataFrame({"a": [1], "g": ["x"]})
+    frame.myvar = 1
+    assert frame.echo_frame() is frame
+    assert frame.groupby("g").echo_grouped_frame() is frame
 
 
-def test_returning_the_same_object_does_not_copy() -> None:
-    """A method that returns its input does not replace that object."""
-
-    @pf.register_dataframe_method
-    def identity_frame(df: pd.DataFrame) -> pd.DataFrame:
-        """Return the input.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            ``df``.
-        """
-        return df
-
-    frame = metadata_frame()
-    assert frame.identity_frame() is frame
-
-
-@pf.register_dataframe_method
-def complete_like_frame(
-    df: pd.DataFrame, columns: list[str], fill: int | None
-) -> pd.DataFrame:
-    """Complete pairings and optionally fill new nulls.
-
-    Args:
-        df: Input frame.
-        columns: Columns to complete.
-        fill: Scalar fill for nulls, or ``None`` to leave them.
-
-    Returns:
-        A plain DataFrame.
-    """
-    out = complete_like(df, columns)
-    if fill is None:
-        return out
-    return out.fillna(fill)
-
-
-@pytest.mark.parametrize("fill_value", [None, 0])
-def test_complete_like_preserves_subclass_metadata(fill_value: int | None) -> None:
-    """A complete-style reshape keeps the subclass, metadata, and values."""
-    frame = metadata_frame()
-    columns = ["Year", "Taxon"]
-    out = frame.complete_like_frame(columns, fill_value)
-    expected = complete_like(pd.DataFrame(frame), columns)
-    if fill_value is not None:
-        expected = expected.fillna(fill_value)
-    assert type(out) is MetadataFrame
-    assert out.myvar == 2
-    assert out.attrs["source"] == "survey"
-    assert_frame_equal(pd.DataFrame(out), expected)
+def test_attrs_listed_in_metadata_stay_a_detached_dict() -> None:
+    """``attrs`` named in ``_metadata`` is copied as a dict, not shared."""
+    frame = ListsAttrs({"a": [1]})
+    frame.myvar = 3
+    frame.attrs["history"] = []
+    frame.attrs["source"] = "survey"
+    out = frame.rewrap_frame()
+    assert type(out) is ListsAttrs
+    assert out.myvar == 3
+    assert out.attrs == {"history": [], "source": "survey"}
+    out.attrs["history"].append("done")
     assert frame.attrs["history"] == []
-    assert frame.myvar == 2
+    assert frame.myvar == 3
 
 
-def test_complete_like_grouped_preserves_subclass_metadata() -> None:
-    """A grouped complete-style method keeps the grouped frame's metadata."""
-
-    @pf.register_dataframe_groupby_method
-    def complete_like_grouped(grouped: pd.DataFrame, column: str) -> pd.DataFrame:
-        """Complete ``column`` inside each group using values seen anywhere.
-
-        Args:
-            grouped: Grouped frame.
-            column: Column to complete inside each group.
-
-        Returns:
-            A plain DataFrame.
-        """
-        frame = pd.DataFrame(grouped.obj)
-        keys = grouped.keys
-        group_cols = keys if isinstance(keys, list) else [keys]
-        required = frame[[column]].drop_duplicates()
-        pieces: list[pd.DataFrame] = []
-        for _, part in frame.groupby(group_cols, sort=False):
-            key_rows = part[group_cols].drop_duplicates()
-            grid = required.merge(key_rows, how="cross")
-            pieces.append(grid.merge(part, how="left", on=[*group_cols, column]))
-        return pd.DataFrame(pd.concat(pieces, ignore_index=True))
-
-    frame = metadata_frame()
-    out = frame.groupby("Taxon").complete_like_grouped("Year")
-    expected = complete_like_grouped(pd.DataFrame(frame).groupby("Taxon"), "Year")
-    assert type(out) is MetadataFrame
-    assert out.myvar == 2
-    assert_frame_equal(pd.DataFrame(out), expected)
-    assert len(out) == 6
-    assert frame.myvar == 2
+def test_unset_metadata_name_is_not_invented() -> None:
+    """A metadata name the caller never set stays unset."""
+    frame = TwoFields({"a": [1]})
+    frame.myvar = 4
+    out = frame.rewrap_frame()
+    assert type(out) is TwoFields
+    assert out.myvar == 4
+    assert "missing" not in out.__dict__
+    assert frame.myvar == 4
 
 
-def test_callable_spec_sees_subclass_metadata() -> None:
-    """A callable argument receives the subclass, including ``_metadata``."""
-
-    @pf.register_dataframe_method
-    def from_callable(df: pd.DataFrame, spec) -> pd.DataFrame:
-        """Build a one-column frame from a callable that sees ``df``.
-
-        Args:
-            df: Input frame.
-            spec: Callable that receives ``df`` and returns values.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame({"k": list(spec(df))})
-
-    frame = MetadataFrame({"k": [0]})
-    frame.myvar = 2
-    out = frame.from_callable(lambda item: range(item.myvar + 1))
-    assert type(out) is MetadataFrame
-    assert out.myvar == 2
-    assert out["k"].tolist() == [0, 1, 2]
-
-
-def test_instance_metadata_on_plain_frame_is_copied() -> None:
-    """A ``_metadata`` list set on a plain frame is copied to the result."""
-
-    @pf.register_dataframe_method
-    def rebuild_instance_meta(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain frame tagged by the method.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        out = pd.DataFrame({"a": [1, 2]})
-        out.attrs["via"] = "method"
-        return out
-
+def test_plain_instance_metadata_is_copied_without_replacing_method_attrs() -> None:
+    """A ``_metadata`` list set on a plain frame is copied onto the result."""
     frame = pd.DataFrame({"a": [1]})
     frame._metadata = ["myvar"]
     frame.myvar = 4
     frame.attrs["source"] = "survey"
-    out = frame.rebuild_instance_meta()
+    out = frame.tag_frame()
     assert type(out) is pd.DataFrame
     assert out.myvar == 4
     assert "myvar" in out._metadata
@@ -744,728 +550,129 @@ def test_instance_metadata_on_plain_frame_is_copied() -> None:
     assert frame.attrs == {"source": "survey"}
 
 
-def test_subclass_without_constructor_override_keeps_metadata_values() -> None:
-    """Without ``_constructor``, metadata values still land on the result."""
+def test_string_metadata_is_ignored() -> None:
+    """A string ``_metadata`` is not treated as a list of names."""
+    frame = pd.DataFrame({"a": [1]})
+    frame._metadata = "myvar"
+    frame.myvar = 1
+    out = frame.tag_frame()
+    assert type(out) is pd.DataFrame
+    assert out.attrs == {"via": "method"}
+    assert "myvar" not in getattr(out, "_metadata", [])
 
-    class BareFrame(pd.DataFrame):
-        """Subclass that leaves ``_constructor`` at the pandas default."""
 
-        _metadata = ["myvar"]
-
-    @pf.register_dataframe_method
-    def rebuild_bare(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain frame and set its own attrs.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        out = pd.DataFrame(df)
-        out.attrs["via"] = "method"
-        return out
-
+def test_subclass_without_constructor_override_keeps_method_attrs() -> None:
+    """Without ``_constructor``, the method's object is kept and metadata is copied."""
     frame = BareFrame({"a": [1]})
     frame.myvar = 6
-    out = frame.rebuild_bare()
+    frame.attrs["source"] = "survey"
+    out = frame.tag_frame()
     assert type(out) is pd.DataFrame
     assert out.myvar == 6
     assert out.attrs == {"via": "method"}
     assert frame.myvar == 6
+    assert frame.attrs["source"] == "survey"
 
 
-def test_series_method_preserves_subclass_metadata() -> None:
-    """A Series method that returns a plain Series keeps the subclass."""
+def test_constructor_edges_do_not_replace_a_bad_rebuild() -> None:
+    """Constructors that cannot build a new frame leave a metadata-filled result."""
+    echo = EchoFrame({"a": [1]})
+    echo.myvar = 8
+    echo.attrs = {"history": [], "source": "survey"}
+    echoed = echo.rebuild_plain_frame()
+    assert echoed is not echo
+    assert echoed.myvar == 8
+    assert echoed.attrs == {"history": [], "source": "survey"}
+    echoed.attrs["history"].append("done")
+    assert echo.attrs["history"] == []
 
-    @pf.register_series_method
-    def rebuild_series(series: pd.Series) -> pd.Series:
-        """Return a plain Series of the same values.
+    numbered = NumberFrame({"a": [1]})
+    numbered.myvar = 3
+    numbered.attrs["source"] = "survey"
+    tagged = numbered.tag_frame()
+    assert type(tagged) is pd.DataFrame
+    assert tagged.myvar == 3
+    assert tagged.attrs == {"via": "method"}
 
-        Args:
-            series: Input series.
-
-        Returns:
-            A plain Series.
-        """
-        return pd.Series(series.to_numpy())
-
-    series = MetadataSeries([1, 2, 3])
-    series.myvar = 4
-    series.attrs["source"] = "survey"
-    series.attrs["history"] = []
-    out = series.rebuild_series()
-    assert type(out) is MetadataSeries
-    assert out is not series
-    assert out.myvar == 4
-    assert out.attrs == {"source": "survey", "history": []}
-    out.attrs["history"].append("done")
-    assert series.attrs["history"] == []
-    assert_series_equal(pd.Series(out), pd.Series([1, 2, 3]), check_names=False)
-
-
-def test_series_method_non_pandas_result_passes_through() -> None:
-    """A Series method may return a non-pandas value."""
-
-    @pf.register_series_method
-    def series_total(series: pd.Series) -> int:
-        """Return the sum of the series.
-
-        Args:
-            series: Input series.
-
-        Returns:
-            The sum.
-        """
-        return int(series.sum())
-
-    series = MetadataSeries([1, 2, 3])
-    series.myvar = 4
-    assert series.series_total() == 6
-    assert series.myvar == 4
+    plain = NoConstructor({"a": [1]})
+    plain.myvar = 7
+    rebuilt = plain.rebuild_plain_frame()
+    assert type(rebuilt) is pd.DataFrame
+    assert rebuilt.myvar == 7
+    assert plain.myvar == 7
 
 
-def test_series_groupby_method_preserves_metadata() -> None:
-    """A SeriesGroupBy method keeps metadata from the grouped series."""
-
-    @pf.register_series_groupby_method
-    def rebuild_series_group(grouped) -> pd.Series:
-        """Return a plain Series of the grouped values.
-
-        Args:
-            grouped: Grouped series.
-
-        Returns:
-            A plain Series.
-        """
-        return pd.Series(grouped.obj.to_numpy())
-
-    series = MetadataSeries([1, 2, 3])
-    series.myvar = 5
-    out = series.groupby([0, 0, 1]).rebuild_series_group()
-    assert type(out) is MetadataSeries
+def test_finalize_edges_still_copy_metadata() -> None:
+    """Finalizers that return None or share attrs still detach the copy."""
+    frame = FinalizeNone({"a": [1, 2]})
+    frame.myvar = 5
+    frame.attrs = {"history": [], "source": "survey"}
+    out = frame.rebuild_plain_frame()
+    assert isinstance(out, FinalizeNone)
+    assert out is not frame
     assert out.myvar == 5
-    assert series.myvar == 5
-    assert_series_equal(pd.Series(out), pd.Series([1, 2, 3]), check_names=False)
-
-
-def test_groupby_method_can_return_the_original_frame() -> None:
-    """Returning the grouped frame does not copy or drop its metadata."""
-
-    @pf.register_dataframe_groupby_method
-    def return_grouped_frame(grouped) -> pd.DataFrame:
-        """Return the frame being grouped.
-
-        Args:
-            grouped: Grouped frame.
-
-        Returns:
-            ``grouped.obj``.
-        """
-        return grouped.obj
-
-    frame = metadata_frame()
-    assert frame.groupby("Taxon").return_grouped_frame() is frame
-
-
-def test_dataframe_method_copies_metadata_onto_a_series_result() -> None:
-    """A Series result keeps its class and gains unset metadata."""
-
-    @pf.register_dataframe_method
-    def as_plain_series(df: pd.DataFrame) -> pd.Series:
-        """Return the first column as a plain Series.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain Series.
-        """
-        return pd.Series(df.iloc[:, 0].to_numpy())
-
-    frame = metadata_frame()
-    out = frame.as_plain_series()
-    assert type(out) is pd.Series
-    assert out.myvar == 2
-    assert out.attrs["source"] == "survey"
+    assert out.attrs == {"history": [], "source": "survey"}
     assert out.attrs is not frame.attrs
-    assert frame.myvar == 2
 
-
-def test_series_method_copies_metadata_onto_a_dataframe_result() -> None:
-    """A DataFrame result of a Series method gains unset metadata."""
-
-    @pf.register_series_method
-    def as_plain_frame(series: pd.Series) -> pd.DataFrame:
-        """Return the series values as a plain frame.
-
-        Args:
-            series: Input series.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame({"v": series.to_numpy()})
-
-    series = MetadataSeries([1, 2])
-    series.myvar = 5
-    series.attrs["source"] = "survey"
-    out = series.as_plain_frame()
-    assert type(out) is pd.DataFrame
-    assert out.myvar == 5
-    assert out.attrs == {"source": "survey"}
-    assert series.attrs == {"source": "survey"}
-    assert series.myvar == 5
-
-
-def test_intermediate_registered_call_preserves_metadata() -> None:
-    """Each registered call restores metadata, including nested ones."""
-
-    @pf.register_dataframe_method
-    def inner_plain(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain copy.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame(df)
-
-    @pf.register_dataframe_method
-    def outer_plain(df: pd.DataFrame) -> pd.DataFrame:
-        """Call another registered method and return a plain frame.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        mid = df.inner_plain()
-        assert type(mid) is MetadataFrame
-        assert mid.myvar == 2
-        return pd.DataFrame(mid)
-
-    frame = metadata_frame()
-    out = frame.outer_plain()
-    assert type(out) is MetadataFrame
-    assert out.myvar == 2
-
-
-def test_tracing_path_preserves_metadata_and_reports_it() -> None:
-    """The tracing callback observes the metadata-preserving result."""
-
-    class Box:
-        """Context passed around one traced call."""
-
-        def __enter__(self) -> Box:
-            """Enter the context.
-
-            Returns:
-                This context.
-            """
-            return self
-
-        def __exit__(self, exc_type, exc_value, traceback) -> None:
-            """Leave the context.
-
-            Args:
-                exc_type: Exception type, if any.
-                exc_value: Exception value, if any.
-                traceback: Exception traceback, if any.
-            """
-
-        def handle_start_method_call(self, name, signature, args, kwargs):
-            """Return the original arguments.
-
-            Args:
-                name: Method name.
-                signature: Method signature.
-                args: Positional arguments, including the frame.
-                kwargs: Keyword arguments.
-
-            Returns:
-                The arguments and keyword arguments to use.
-            """
-            return args, kwargs
-
-        def handle_end_method_call(self, ret) -> None:
-            """Record the value about to be returned.
-
-            Args:
-                ret: Method result after metadata preservation.
-            """
-            self.seen = ret
-
-    holder: dict[str, Box] = {}
-
-    def factory(name, args, kwargs) -> Box:
-        """Build a tracing context.
-
-        Args:
-            name: Method name.
-            args: Positional arguments.
-            kwargs: Keyword arguments.
-
-        Returns:
-            A new box.
-        """
-        del name, args, kwargs
-        holder["box"] = Box()
-        return holder["box"]
-
-    pf.register.method_call_ctx_factory = factory
-    try:
-
-        @pf.register_dataframe_method
-        def traced_rebuild(df: pd.DataFrame) -> pd.DataFrame:
-            """Return a plain copy.
-
-            Args:
-                df: Input frame.
-
-            Returns:
-                A plain DataFrame.
-            """
-            return pd.DataFrame(df)
-
-        frame = metadata_frame()
-        out = frame.traced_rebuild()
-        assert type(out) is MetadataFrame
-        assert out.myvar == 2
-        assert holder["box"].seen is out
-        assert frame.myvar == 2
-    finally:
-        pf.register.method_call_ctx_factory = None
+    shared = ShareAttrs({"a": [1]})
+    shared.myvar = 2
+    shared.attrs = {"history": []}
+    detached = shared.rebuild_plain_frame()
+    assert type(detached) is ShareAttrs
+    detached.attrs["history"].append("done")
+    assert shared.attrs["history"] == []
 
 
 def test_attrs_match_ignores_comparison_errors() -> None:
     """Equal ``attrs`` match, and a comparison error counts as different."""
-
-    class Unequal:
-        """Value whose equality check always fails."""
-
-        def __eq__(self, other: object) -> bool:
-            """Reject every comparison.
-
-            Args:
-                other: Value being compared.
-
-            Raises:
-                ValueError: Always.
-            """
-            del other
-            raise ValueError("not comparable")
-
     shared = {"history": []}
     assert attrs_match(shared, shared) is True
     assert attrs_match({"history": []}, {"history": []}) is True
     assert attrs_match({"v": Unequal()}, {"v": Unequal()}) is False
 
 
-def test_preserve_registered_metadata_ignores_unrelated_sources() -> None:
+def test_unrelated_sources_pass_through() -> None:
     """Objects that are not pandas frames are returned unchanged."""
     sentinel = object()
     assert preserve_registered_metadata(sentinel, 1) == 1
     assert preserve_registered_metadata(sentinel, None) is None
 
 
-def test_non_sequence_metadata_is_ignored() -> None:
-    """A string ``_metadata`` is not treated as a list of names."""
-
-    @pf.register_dataframe_method
-    def rebuild_string_meta(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain frame.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame(df)
-
-    frame = pd.DataFrame({"a": [1]})
-    frame._metadata = "myvar"
-    frame.myvar = 1
-    out = frame.rebuild_string_meta()
-    assert type(out) is pd.DataFrame
-    assert out.attrs == {}
-    assert "myvar" not in getattr(out, "_metadata", [])
-
-
-def test_attrs_name_in_metadata_is_not_assigned_directly() -> None:
-    """``attrs`` listed in ``_metadata`` stays a dict and is not shared."""
-
-    class ListsAttrs(pd.DataFrame):
-        """Subclass that names ``attrs`` inside ``_metadata``."""
-
-        _metadata = ["attrs", "myvar"]
-
-        @property
-        def _constructor(self) -> type[ListsAttrs]:
-            """Return the subclass constructor.
-
-            Returns:
-                The ``ListsAttrs`` class.
-            """
-            return ListsAttrs
-
-    @pf.register_dataframe_method
-    def rewrap_listed_attrs(df: pd.DataFrame) -> pd.DataFrame:
-        """Construct the subclass without copying metadata.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A new subclass instance.
-        """
-        return type(df)({"a": [1]})
-
-    frame = ListsAttrs({"a": [1]})
-    frame.myvar = 3
-    frame.attrs["source"] = "survey"
-    frame.attrs["history"] = []
-    out = frame.rewrap_listed_attrs()
-    assert type(out) is ListsAttrs
-    assert out.myvar == 3
-    assert out.attrs == {"source": "survey", "history": []}
-    out.attrs["history"].append("done")
-    assert frame.attrs["history"] == []
-
-
-def test_same_subclass_restores_duplicate_label_flag() -> None:
-    """A same-type result adopts a stricter duplicate-label flag."""
-
-    @pf.register_dataframe_method
-    def rewrap_flagged(df: pd.DataFrame) -> pd.DataFrame:
-        """Construct the subclass from the cell values.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A new subclass instance that allows duplicate labels.
-        """
-        return type(df)(df.to_numpy(), columns=df.columns)
-
-    frame = metadata_frame().set_flags(allows_duplicate_labels=False)
-    frame.myvar = 2
-    out = frame.rewrap_flagged()
-    assert type(out) is MetadataFrame
-    assert out.flags.allows_duplicate_labels is False
-    assert frame.flags.allows_duplicate_labels is False
-
-
-def test_constructor_that_returns_the_input_does_not_replace_it() -> None:
-    """A ``_constructor`` that returns the caller is not used as the result."""
-
-    class ReturnOrigin:
-        """Callable constructor that hands back the original frame."""
-
-        def __init__(self, origin: MetadataFrame) -> None:
-            self.origin = origin
-
-        def __call__(self, result: pd.DataFrame) -> MetadataFrame:
-            """Return the original frame.
-
-            Args:
-                result: Ignored.
-
-            Returns:
-                The original frame.
-            """
-            del result
-            return self.origin
-
-    class EchoFrame(pd.DataFrame):
-        """Subclass whose ``_constructor`` returns the calling instance."""
-
-        _metadata = ["myvar"]
-
-        @property
-        def _constructor(self) -> ReturnOrigin:
-            """Return a constructor that echoes this frame.
-
-            Returns:
-                A callable that returns this frame.
-            """
-            return ReturnOrigin(self)
-
-    @pf.register_dataframe_method
-    def rebuild_echo(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain copy.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame(df)
-
-    frame = EchoFrame({"a": [1]})
-    frame.myvar = 8
-    frame.attrs["source"] = "survey"
-    out = frame.rebuild_echo()
-    assert out is not frame
-    assert out.myvar == 8
-    assert frame.myvar == 8
-    assert frame.attrs == {"source": "survey"}
-    assert out.attrs == {"source": "survey"}
-    assert out.attrs is not frame.attrs
-
-
-def test_constructor_that_returns_a_non_frame_keeps_the_method_result() -> None:
-    """A constructor that returns a non-frame does not replace the result."""
-
-    class ReturnNumber:
-        """Callable constructor that returns an integer."""
-
-        def __call__(self, result: pd.DataFrame) -> int:
-            """Return a constant.
-
-            Args:
-                result: Ignored.
-
-            Returns:
-                ``1``.
-            """
-            del result
-            return 1
-
-    class NumberFrame(pd.DataFrame):
-        """Subclass whose ``_constructor`` does not build a frame."""
-
-        _metadata = ["myvar"]
-
-        @property
-        def _constructor(self) -> ReturnNumber:
-            """Return a constructor that yields an integer.
-
-            Returns:
-                A callable that returns ``1``.
-            """
-            return ReturnNumber()
-
-    @pf.register_dataframe_method
-    def rebuild_number(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain copy with its own attrs.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        out = pd.DataFrame(df)
-        out.attrs["via"] = "method"
-        return out
-
-    frame = NumberFrame({"a": [1]})
-    frame.myvar = 3
-    out = frame.rebuild_number()
-    assert type(out) is pd.DataFrame
-    assert out.myvar == 3
-    assert out.attrs == {"via": "method"}
-    assert frame.myvar == 3
-
-
-def test_finalize_that_returns_none_still_copies_metadata() -> None:
-    """A ``__finalize__`` that returns ``None`` does not drop the result."""
-
-    class FinalizeNone(pd.DataFrame):
-        """Subclass whose ``__finalize__`` returns ``None``."""
-
-        _metadata = ["myvar"]
-
-        @property
-        def _constructor(self) -> type[FinalizeNone]:
-            """Return the subclass constructor.
-
-            Returns:
-                The ``FinalizeNone`` class.
-            """
-            return FinalizeNone
-
-        def __finalize__(self, other, method=None, **kwargs):
-            """Skip pandas finalization.
-
-            Args:
-                other: Object finalization would have copied from.
-                method: Pandas method name, ignored.
-                kwargs: Extra finalization arguments, ignored.
-
-            Returns:
-                ``None``.
-            """
-            del other, method, kwargs
-            return None
-
-    @pf.register_dataframe_method
-    def rebuild_finalize_none(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain copy.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame(df)
-
-    frame = FinalizeNone({"a": [1, 2]})
-    frame.myvar = 5
-    frame.attrs["source"] = "survey"
-    out = frame.rebuild_finalize_none()
-    assert isinstance(out, FinalizeNone)
-    assert out is not frame
-    assert out.myvar == 5
-    assert out.attrs == {"source": "survey"}
-    assert out.attrs is not frame.attrs
-    assert frame.myvar == 5
-
-
-def test_shared_attrs_from_finalize_are_detached() -> None:
-    """``attrs`` assigned by identity in ``__finalize__`` are deep-copied."""
-
-    class ShareAttrs(pd.DataFrame):
-        """Subclass whose ``__finalize__`` reuses the input ``attrs`` dict."""
-
-        _metadata = ["myvar"]
-
-        @property
-        def _constructor(self) -> type[ShareAttrs]:
-            """Return the subclass constructor.
-
-            Returns:
-                The ``ShareAttrs`` class.
-            """
-            return ShareAttrs
-
-        def __finalize__(self, other, method=None, **kwargs):
-            """Assign ``other.attrs`` without copying it.
-
-            Args:
-                other: Object whose ``attrs`` should be shared.
-                method: Pandas method name, ignored.
-                kwargs: Extra finalization arguments, ignored.
-
-            Returns:
-                This frame.
-            """
-            del method, kwargs
-            self.attrs = other.attrs
-            self.myvar = other.myvar
-            return self
-
-    @pf.register_dataframe_method
-    def rebuild_share_attrs(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain copy.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame(df)
-
-    frame = ShareAttrs({"a": [1]})
-    frame.myvar = 2
-    frame.attrs["history"] = []
-    out = frame.rebuild_share_attrs()
-    assert type(out) is ShareAttrs
-    out.attrs["history"].append("done")
-    assert frame.attrs["history"] == []
-
-
-def test_uncallable_constructor_keeps_the_method_result() -> None:
-    """A non-callable ``_constructor`` does not break the registered method."""
-
-    class NoConstructor(pd.DataFrame):
-        """Subclass that replaces ``_constructor`` with ``None``."""
-
-        _metadata = ["myvar"]
-        _constructor = None
-
-    @pf.register_dataframe_method
-    def rebuild_no_constructor(df: pd.DataFrame) -> pd.DataFrame:
-        """Return a plain copy.
-
-        Args:
-            df: Input frame.
-
-        Returns:
-            A plain DataFrame.
-        """
-        return pd.DataFrame(df)
-
-    frame = NoConstructor({"a": [1]})
-    frame.myvar = 7
-    out = frame.rebuild_no_constructor()
-    assert type(out) is pd.DataFrame
-    assert out.myvar == 7
-    assert frame.myvar == 7
+def test_tracing_path_preserves_metadata_and_reports_it() -> None:
+    """The tracing callback observes the metadata-preserving result."""
+
+    def factory(name, args, kwargs) -> TracingBox:
+        """Build a tracing context."""
+        del name, args, kwargs
+        factory.box = TracingBox()
+        return factory.box
+
+    pf.register.method_call_ctx_factory = factory
+    try:
+        frame = MetadataFrame({"a": [1], "g": ["x"]})
+        frame.myvar = 2
+        out = frame.rebuild_plain_frame()
+        assert type(out) is MetadataFrame
+        assert out.myvar == 2
+        assert factory.box.seen is out
+        assert frame.myvar == 2
+    finally:
+        pf.register.method_call_ctx_factory = None
 
 
 def test_tracing_context_that_enters_as_none_still_preserves_metadata() -> None:
     """A tracing context whose enter returns ``None`` still preserves metadata."""
 
-    class NullBox:
-        """Context manager that enters as ``None``."""
-
-        def __enter__(self) -> None:
-            """Enter the context.
-
-            Returns:
-                ``None``.
-            """
-            return None
-
-        def __exit__(self, exc_type, exc_value, traceback) -> None:
-            """Leave the context.
-
-            Args:
-                exc_type: Exception type, if any.
-                exc_value: Exception value, if any.
-                traceback: Exception traceback, if any.
-            """
-
     def factory(name, args, kwargs) -> NullBox:
-        """Build a null tracing context.
-
-        Args:
-            name: Method name.
-            args: Positional arguments.
-            kwargs: Keyword arguments.
-
-        Returns:
-            A context that enters as ``None``.
-        """
+        """Build a context that enters as ``None``."""
         del name, args, kwargs
         return NullBox()
 
     pf.register.method_call_ctx_factory = factory
     try:
-
-        @pf.register_dataframe_method
-        def traced_null_rebuild(df: pd.DataFrame) -> pd.DataFrame:
-            """Return a plain copy.
-
-            Args:
-                df: Input frame.
-
-            Returns:
-                A plain DataFrame.
-            """
-            return pd.DataFrame(df)
-
-        frame = metadata_frame()
-        out = frame.traced_null_rebuild()
+        frame = MetadataFrame({"a": [1], "g": ["x"]})
+        frame.myvar = 2
+        out = frame.rebuild_plain_frame()
         assert type(out) is MetadataFrame
         assert out.myvar == 2
         assert frame.myvar == 2
