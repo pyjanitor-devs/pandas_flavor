@@ -25,7 +25,7 @@ During method call `pandas_flavor` will create object of class `tracing_ctx` the
 `handle_start_method_call` and `handle_end_method_call` will be called before and after actual method call. The input arguments
 and return object of actual method call will be passed to corresponding `tracing_ctx` method.
 
-`handle_end_method_call` receives the value about to be returned to the caller. For a DataFrame or Series that is the object after metadata preservation, which can be a rebuilt subclass rather than the object the method itself returned. Preservation runs inside the tracing context, so an error there is also passed to `__exit__`. A subclass constructor or finalizer that raises is not one of those errors: the method's own result is returned instead.
+`handle_end_method_call` receives the value about to be returned to the caller. For a DataFrame or Series that is the object after metadata preservation, which can be a rebuilt subclass rather than the object the method itself returned. Preservation runs inside the tracing context, so an error there is also passed to `__exit__`. A subclass constructor, `__finalize__`, or metadata copy that raises propagates to the caller and is passed to `__exit__`.
 
 So `handle_start_method_call` and `handle_end_method_call` will have the chance to implement required tracing logic.
 Aslo, __exit__ method will be called if any exception would occur. This way it is possible to handle the situation of

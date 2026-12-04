@@ -11,6 +11,7 @@ from __future__ import annotations
 from copy import deepcopy
 
 import pandas as pd
+import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from hypothesis.extra.pandas import column, data_frames, range_indexes, series
@@ -181,6 +182,22 @@ class UncopyableFrame(pd.DataFrame):
         """Refuse to copy."""
         del deep
         raise RuntimeError("no copy")
+
+
+class ReturnsSelf(pd.DataFrame):
+    """Subclass whose ``copy`` returns the same object."""
+
+    _metadata = ["myvar"]
+
+    @property
+    def _constructor(self) -> type[ReturnsSelf]:
+        """Return this subclass."""
+        return ReturnsSelf
+
+    def copy(self, deep: bool = True) -> ReturnsSelf:
+        """Return this frame."""
+        del deep
+        return self
 
 
 class NoConstructor(pd.DataFrame):
@@ -367,6 +384,22 @@ def registered(decorator, name: str, body):
     return decorator(method)
 
 
+def share_caller_attrs(df: pd.DataFrame) -> pd.DataFrame:
+    """Return the subclass using the caller's ``attrs`` dict."""
+    out = type(df)(df)
+    out.myvar = df.myvar
+    out.attrs = df.attrs
+    return out
+
+
+def clear_attrs(df: pd.DataFrame) -> pd.DataFrame:
+    """Return the subclass with ``myvar`` set and ``attrs`` empty."""
+    out = type(df)(df)
+    out.myvar = df.myvar
+    out.attrs = {}
+    return out
+
+
 def plain_frame(df: pd.DataFrame) -> pd.DataFrame:
     """Return a plain copy of ``df``."""
     return pd.DataFrame(df)
@@ -424,6 +457,9 @@ registered(
     lambda grouped: plain_series(grouped.obj),
 )
 registered(pf.register_dataframe_method, "echo_frame", lambda df: df)
+registered(pf.register_dataframe_method, "echo_copy", lambda df: df.copy())
+registered(pf.register_dataframe_method, "share_caller_attrs", share_caller_attrs)
+registered(pf.register_dataframe_method, "clear_attrs", clear_attrs)
 registered(
     pf.register_dataframe_groupby_method,
     "echo_grouped_frame",
@@ -638,15 +674,13 @@ def test_returning_another_frame_does_not_mutate_it() -> None:
     assert caller.attrs["history"] == [1]
 
 
-def test_finalize_error_returns_the_method_result() -> None:
-    """A finalizer that raises leaves the method's result unchanged."""
+def test_finalize_error_propagates() -> None:
+    """A finalizer that raises reaches the caller."""
     frame = BoomFinalize({"a": [1]})
     frame.myvar = 6
     frame.attrs["source"] = "survey"
-    out = frame.rebuild_plain_frame()
-    assert type(out) is pd.DataFrame
-    assert out.attrs == {}
-    assert "myvar" not in out.__dict__
+    with pytest.raises(RuntimeError, match="finalize failed"):
+        frame.rebuild_plain_frame()
     assert frame.myvar == 6
     assert frame.attrs == {"source": "survey"}
 
@@ -670,43 +704,140 @@ def test_shared_attrs_on_copy_are_detached() -> None:
     caller = MetadataFrame({"a": [1]})
     caller.myvar = 2
     caller.attrs = {"history": [1], "source": "survey"}
+    caller = caller.set_flags(allows_duplicate_labels=False)
     other = ShareAttrsOnCopy({"b": [1]})
     other.myvar = 4
     other.attrs["history"] = []
     out = caller.return_other_frame(other)
     assert out is not other
     assert out.myvar == 4
+    assert out.flags.allows_duplicate_labels is False
+    assert other.flags.allows_duplicate_labels is True
     out.attrs["history"].append("done")
     assert other.attrs["history"] == []
     assert caller.attrs["history"] == [1]
 
 
-def test_uncopyable_result_is_left_unchanged() -> None:
-    """When a returned frame cannot be copied, it is not modified."""
+def test_uncopyable_result_raises() -> None:
+    """A copy failure while attaching metadata reaches the caller."""
     caller = MetadataFrame({"a": [1]})
     caller.myvar = 2
     caller.attrs = {"history": [1], "source": "survey"}
     other = UncopyableFrame({"b": [3]})
     other.myvar = None
-    out = caller.return_other_frame(other)
-    assert out is other
+    with pytest.raises(RuntimeError, match="no copy"):
+        caller.return_other_frame(other)
     assert other.myvar is None
     assert other.attrs == {}
     assert caller.myvar == 2
+    assert caller.attrs == {"history": [1], "source": "survey"}
 
 
-def test_constructor_error_returns_the_method_result() -> None:
-    """A constructor that raises does not replace or alter the method result."""
+def test_copy_that_returns_the_same_object_raises() -> None:
+    """A copy that is not a new object is an error."""
+    caller = MetadataFrame({"a": [1]})
+    caller.myvar = 2
+    caller.attrs = {"history": [1]}
+    other = ReturnsSelf({"b": [1]})
+    other.myvar = None
+    with pytest.raises(RuntimeError, match="Could not copy"):
+        caller.return_other_frame(other)
+    assert other.myvar is None
+    assert caller.attrs == {"history": [1]}
+    assert caller.myvar == 2
+
+
+def test_constructor_error_propagates() -> None:
+    """A constructor that raises reaches the caller."""
     frame = StrictFrame({"x": [1]})
     frame.myvar = 4
     frame.attrs["source"] = "survey"
-    out = frame.frame_without_x()
-    assert type(out) is pd.DataFrame
-    assert list(out.columns) == ["y"]
-    assert out.attrs == {}
-    assert "myvar" not in out.__dict__
+    with pytest.raises(ValueError, match="Strict needs column x"):
+        frame.frame_without_x()
     assert frame.myvar == 4
     assert frame.attrs == {"source": "survey"}
+
+
+def test_plain_argument_is_rebuilt_as_the_caller_subclass() -> None:
+    """A plain DataFrame argument comes back as the caller's subclass."""
+    caller = MetadataFrame({"a": [1]})
+    caller.myvar = 2
+    caller.attrs = {"history": [1], "k": 1}
+    other = pd.DataFrame({"y": [1]})
+    other.attrs["mine"] = 1
+    other.attrs["k"] = 9
+    out = caller.return_other_frame(other)
+    assert type(out) is MetadataFrame
+    assert out is not other
+    assert list(other.columns) == ["y"]
+    assert other.attrs == {"mine": 1, "k": 9}
+    assert "myvar" not in other.__dict__
+    assert out.myvar == 2
+    assert out.attrs["mine"] == 1
+    assert out.attrs["k"] == 9
+    assert out.attrs["history"] == [1]
+    out.attrs["history"].append("done")
+    out.attrs["mine"] = 5
+    assert caller.attrs == {"history": [1], "k": 1}
+    assert other.attrs == {"mine": 1, "k": 9}
+
+
+def test_wrapper_deep_copies_attrs_once() -> None:
+    """The subclass path deep-copies ``attrs`` once, then leaves them detached."""
+    calls = {"n": 0}
+    real = pf.register.deepcopy
+
+    def counted(value, *args, **kwargs):
+        """Count deep copies made by the wrapper."""
+        calls["n"] += 1
+        return real(value, *args, **kwargs)
+
+    pf.register.deepcopy = counted
+    try:
+        frame = MetadataFrame({"a": [1]})
+        frame.myvar = 2
+        frame.attrs = {"history": [1], "k": 1}
+        calls["n"] = 0
+        rebuilt = frame.rebuild_plain_frame()
+        assert calls["n"] == 1
+        assert rebuilt.attrs == {"history": [1], "k": 1}
+        rebuilt.attrs["history"].append("done")
+        assert frame.attrs["history"] == [1]
+
+        calls["n"] = 0
+        overlaid = frame.plain_with_method_attrs()
+        assert calls["n"] == 1
+        assert overlaid.attrs["mine"] == 1
+        assert overlaid.attrs["k"] == 9
+        assert overlaid.attrs["history"] == [1]
+        overlaid.attrs["history"].append("done")
+        assert frame.attrs["history"] == [1]
+
+        calls["n"] = 0
+        shared = frame.share_caller_attrs()
+        assert calls["n"] == 1
+        assert shared is not frame
+        assert shared.attrs == {"history": [1], "k": 1}
+        shared.attrs["history"].append("z")
+        assert frame.attrs["history"] == [1]
+
+        calls["n"] = 0
+        filled = frame.clear_attrs()
+        assert calls["n"] == 1
+        assert filled.attrs == {"history": [1], "k": 1}
+        filled.attrs["history"].append("z")
+        assert frame.attrs["history"] == [1]
+
+        calls["n"] = 0
+        copied = frame.echo_copy()
+        assert calls["n"] == 0
+        assert copied is not frame
+        assert copied.myvar == 2
+        assert copied.attrs == {"history": [1], "k": 1}
+        copied.attrs["history"].append("x")
+        assert frame.attrs["history"] == [1]
+    finally:
+        pf.register.deepcopy = real
 
 
 def test_rebuild_keeps_attrs_the_method_set() -> None:

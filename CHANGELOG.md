@@ -2,7 +2,8 @@
 
 ## [Unreleased]
 
--   Preserve `_metadata` and `attrs` on DataFrames and Series returned by registered methods (#54). Subclass results are rebuilt with `_constructor` and `__finalize__`. A frame the method already built is copied before metadata is added, and a constructor error leaves that result unchanged.
+-   Preserve `_metadata` and `attrs` on DataFrames and Series returned by registered methods (#54). Subclass results are rebuilt with `_constructor` and `__finalize__`. A same-kind plain DataFrame or Series, including one passed in as an argument, is rebuilt as the caller's subclass. A frame the method already built is copied before metadata is added. Errors from the subclass constructor, `__finalize__`, or that copy propagate to the caller.
+-   `handle_end_method_call` receives the DataFrame or Series after metadata preservation, which can be a rebuilt subclass. Preservation runs inside the tracing context, so an error there is passed to `__exit__`.
 
 ## [v0.8.1] - 2025-11-22
 
