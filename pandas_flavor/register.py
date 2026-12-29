@@ -40,6 +40,8 @@ def handle_pandas_extension_call(method, method_signature, obj, args, kwargs):
     It is also possible that
     the context object method `handle_start_method_call`
     will modify original args and kwargs before `method` call.
+    The first positional argument passed to and returned by this hook
+    is the pandas object on which the extension method operates.
 
     `method_call_ctx_factory` is a function
     that should have the following signature:
@@ -91,10 +93,7 @@ def handle_pandas_extension_call(method, method_signature, obj, args, kwargs):
             ) = method_call_ctx.handle_start_method_call(
                 method.__name__, method_signature, all_args, kwargs
             )
-            args = new_args[1:]
-            kwargs = new_kwargs
-
-            ret = method(obj, *args, **kwargs)
+            ret = method(*new_args, **new_kwargs)
 
             method_call_ctx.handle_end_method_call(ret)
 
